@@ -2,6 +2,8 @@ package com.tvhtv.app
 
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -285,7 +287,7 @@ fun TvOsdOverlay(
             && state.osd != OsdMode.CONNECT
         val showProgramAlert = !showDownloadCard
             && state.programAlert != null
-            && state.osd == OsdMode.NONE
+            && (state.osd == OsdMode.NONE || (state.programAlert.isReminder && state.osd == OsdMode.INFOBAR))
             && state.badgeText.isNullOrEmpty()
         var lastProgramAlert by remember { mutableStateOf<ProgramAlert?>(null) }
         if (state.programAlert != null) lastProgramAlert = state.programAlert
@@ -686,7 +688,11 @@ private fun ProgramAlertCard(
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = if (alert.isReminder) "预约开播" else "正在播出",
+                    text = when {
+                        alert.isReminder && alert.leadMinutes > 0 -> "${alert.leadMinutes}分钟后开播"
+                        alert.isReminder -> "预约开播"
+                        else -> "正在播出"
+                    },
                     color = if (alert.isReminder) TvColors.Fav else TvColors.Accent,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -736,6 +742,14 @@ private fun ProgramAlertCard(
         }
 
         if (alert.isReminder) {
+            val countdown = remember(alert.triggeredAtMs, alert.channelId, alert.current.id) { Animatable(1f) }
+            LaunchedEffect(alert.triggeredAtMs, alert.channelId, alert.current.id) {
+                countdown.snapTo(1f)
+                countdown.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = 15_000, easing = LinearEasing),
+                )
+            }
             Spacer(Modifier.height(7.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -751,6 +765,19 @@ private fun ProgramAlertCard(
                     maxLines = 1,
                 )
             }
+            Spacer(Modifier.height(7.dp))
+            LinearProgressIndicator(
+                progress = { countdown.value },
+                color = TvColors.Fav,
+                trackColor = TvColors.Track,
+                strokeCap = StrokeCap.Round,
+                gapSize = 0.dp,
+                drawStopIndicator = {},
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(TvShapes.Compact),
+            )
         }
 
         if (alert.next != null) {
@@ -2274,6 +2301,15 @@ private fun RightMenuOsd(
                 onClick = actions::toggleBackRecall,
             )
             MenuRow(
+                icon = "bell",
+                label = "预约提前提醒",
+                value = TvUiState.reminderLeadLabel(state.reminderLeadMin),
+                valueColor = TvColors.Accent,
+                onLeft = { actions.cycleReminderLead(-1) },
+                onRight = { actions.cycleReminderLead(1) },
+                onClick = { actions.cycleReminderLead(1) },
+            )
+            MenuRow(
                 icon = "sync",
                 label = "刷新频道与节目单",
                 onClick = actions::resyncServer,
@@ -2355,6 +2391,27 @@ private fun UpdateAlertCard(
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
+        )
+        val updateCountdown = remember(release.tag) { Animatable(1f) }
+        LaunchedEffect(release.tag) {
+            updateCountdown.snapTo(1f)
+            updateCountdown.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 15_000, easing = LinearEasing),
+            )
+        }
+        Spacer(Modifier.height(7.dp))
+        LinearProgressIndicator(
+            progress = { updateCountdown.value },
+            color = TvColors.Accent,
+            trackColor = TvColors.Track,
+            strokeCap = StrokeCap.Round,
+            gapSize = 0.dp,
+            drawStopIndicator = {},
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(TvShapes.Compact),
         )
     }
 }

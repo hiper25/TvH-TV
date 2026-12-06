@@ -166,15 +166,19 @@ class MainActivity : ComponentActivity(), TvActions {
                 nextState = nextState.copy(clockEpochSec = now)
             }
             val tuned = st.tuned
-            // Check any user-reserved EPG program reminders across all channels
+            // Check any user-reserved EPG program reminders across all channels (supports early lead time)
             if (st.reminders.isNotEmpty() && st.guide.isNotEmpty()) {
+                val leadSec = st.reminderLeadMin.coerceAtLeast(0) * 60L
                 var firedKey: String? = null
                 var firedAlert: ProgramAlert? = null
                 outer@ for (ch in st.channels) {
                     val progs = st.guide[ch.id] ?: continue
                     for (p in progs) {
                         val key = st.reminderKey(p)
-                        if (key in st.reminders && p.start <= now && now < p.start + 120L) {
+                        if (key in st.reminders && now >= p.start - leadSec && now < p.start + 120L) {
+                            val minsBefore = if (p.start > now) {
+                                ((p.start - now + 59L) / 60L).toInt().coerceAtLeast(1)
+                            } else 0
                             firedKey = key
                             firedAlert = ProgramAlert(
                                 channelId = ch.id,
@@ -183,6 +187,8 @@ class MainActivity : ComponentActivity(), TvActions {
                                 current = p,
                                 next = st.nextProgram(ch.id, now),
                                 isReminder = true,
+                                leadMinutes = minsBefore,
+                                triggeredAtMs = System.currentTimeMillis(),
                             )
                             break@outer
                         }
@@ -264,6 +270,8 @@ class MainActivity : ComponentActivity(), TvActions {
         val savedZapDirection = prefs.getInt("zap_direction", TvUiState.ZAP_DOWN_NEXT)
             .coerceIn(0, TvUiState.ZAP_DIRECTION_LABELS.lastIndex)
         val savedBackRecall = prefs.getBoolean("back_recall_enabled", true)
+        val savedReminderLead = prefs.getInt("reminder_lead_min", 1)
+            .let { if (it in TvUiState.REMINDER_LEAD_OPTIONS) it else 1 }
         subtitlesEnabled = prefs.getBoolean("subtitles_enabled", true)
         interlacedChannelKeys.clear()
         interlacedChannelKeys.addAll(prefs.getStringSet("interlaced_channels", emptySet()).orEmpty())
@@ -295,6 +303,7 @@ class MainActivity : ComponentActivity(), TvActions {
             audioDecoderMode = savedAudioDecoderMode,
             zapDirection = savedZapDirection,
             backRecallEnabled = savedBackRecall,
+            reminderLeadMin = savedReminderLead,
             favorites = savedFavs,
             reminders = savedReminders,
             appVersion = appVersion,
@@ -514,7 +523,8 @@ class MainActivity : ComponentActivity(), TvActions {
 
     override fun setOsd(mode: OsdMode) {
         uiHandler.removeCallbacks(hideInfobarTask)
-        if (mode != OsdMode.NONE) {
+        val keepReminder = uiState.programAlert?.isReminder == true && mode == OsdMode.INFOBAR
+        if (mode != OsdMode.NONE && !keepReminder) {
             uiHandler.removeCallbacks(hideProgramAlertTask)
         }
         val wasConnect = uiState.osd == OsdMode.CONNECT
@@ -526,7 +536,7 @@ class MainActivity : ComponentActivity(), TvActions {
             osd = mode,
             epgDetail = if (mode != OsdMode.EPG) null else uiState.epgDetail,
             connectError = if (mode == OsdMode.CONNECT) uiState.connectError else null,
-            programAlert = if (mode != OsdMode.NONE) null else uiState.programAlert,
+            programAlert = if (mode != OsdMode.NONE && !keepReminder) null else uiState.programAlert,
             clockEpochSec = epochSec(),
         )
         if (mode == OsdMode.CONNECT) {
@@ -887,6 +897,15 @@ class MainActivity : ComponentActivity(), TvActions {
         prefs.edit().putBoolean("back_recall_enabled", next).apply()
         uiState = uiState.copy(backRecallEnabled = next)
         showNotice(if (next) "返回键切回上一台：已开启" else "返回键切回上一台：已关闭")
+    }
+
+    override fun cycleReminderLead(delta: Int) {
+        val opts = TvUiState.REMINDER_LEAD_OPTIONS
+        val curIdx = opts.indexOf(uiState.reminderLeadMin).let { if (it < 0) 1 else it }
+        val next = opts[(curIdx + delta + opts.size) % opts.size]
+        prefs.edit().putInt("reminder_lead_min", next).apply()
+        uiState = uiState.copy(reminderLeadMin = next)
+        showNotice("预约提前提醒：${TvUiState.reminderLeadLabel(next)}")
     }
 
     override fun resyncServer() {
@@ -2031,8 +2050,7 @@ class MainActivity : ComponentActivity(), TvActions {
         if (uiState.osd == OsdMode.NONE || uiState.osd == OsdMode.INFOBAR) {
             // Global OK/Enter quick-jump during 15s reminder popup or update toast
             val alert = uiState.programAlert
-            if (uiState.osd == OsdMode.NONE
-                && alert != null
+            if (alert != null
                 && alert.isReminder
                 && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER)
             ) {

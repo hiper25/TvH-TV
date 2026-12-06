@@ -43,6 +43,8 @@ data class ProgramAlert(
     val current: Tvheadend.Program,
     val next: Tvheadend.Program?,
     val isReminder: Boolean = false,
+    val leadMinutes: Int = 0,
+    val triggeredAtMs: Long = 0L,
 )
 
 @Immutable
@@ -83,6 +85,7 @@ data class TvUiState(
     val audioDecoderMode: Int = 0,
     val zapDirection: Int = ZAP_DOWN_NEXT,
     val backRecallEnabled: Boolean = true,
+    val reminderLeadMin: Int = 1,
     val streamMeta: String = "",
     val streamLoading: Boolean = false,
     val streamLoadingText: String? = null,
@@ -124,6 +127,8 @@ data class TvUiState(
         val VIDEO_DECODER_LABELS = listOf("硬解优先", "软解优先")
         val AUDIO_DECODER_LABELS = listOf("软解优先", "硬解优先")
         val ZAP_DIRECTION_LABELS = listOf("下键下一台", "上键下一台")
+        val REMINDER_LEAD_OPTIONS = listOf(0, 1, 2, 5)
+        fun reminderLeadLabel(min: Int): String = if (min <= 0) "准点" else "提前 ${min} 分钟"
     }
 
     fun favoriteKey(channel: Tvheadend.Channel): String = "${savedAddress.ifEmpty { savedM3uUrl }}|${channel.id}"
@@ -207,6 +212,7 @@ interface TvActions {
     fun cycleAudioDecoderMode(delta: Int)
     fun cycleZapDirection(delta: Int)
     fun toggleBackRecall()
+    fun cycleReminderLead(delta: Int)
     fun resyncServer()
     fun retryPlayback()
     fun exitApp()
