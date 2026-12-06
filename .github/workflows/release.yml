@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -99,9 +101,79 @@ jobs:
           name: TvH-TV-APK
           path: dist/*.apk
 
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+          # 1. Check annotated tag message (if custom notes were provided when creating the tag)
+          tag_msg = ""
+          try:
+              obj_type = git("cat-file", "-t", tag)
+              if obj_type == "tag":
+                  tag_msg = git("for-each-ref", "--format=%(contents)", f"refs/tags/{tag}")
+          except Exception:
+              tag_msg = ""
+
+          # 2. Find previous v* tag before current tag
+          prev_tag = ""
+          try:
+              prev_tag = git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^")
+          except Exception:
+              prev_tag = ""
+
+          log_range = f"{prev_tag}..{tag}" if prev_tag else tag
+          raw_commits = git("log", "--no-merges", "--pretty=format:%h|%s", log_range).splitlines()
+
+          feats, fixes, others = [], [], []
+          for line in raw_commits:
+              if "|" not in line:
+                  continue
+              sha, subj = line.split("|", 1)
+              subj = subj.strip()
+              lower = subj.lower()
+              if lower.startswith("feat:") or lower.startswith("feat("):
+                  text = subj.split(":", 1)[1].strip() if ":" in subj else subj
+                  feats.append(f"- {text} (`{sha}`)")
+              elif lower.startswith("fix:") or lower.startswith("fix("):
+                  text = subj.split(":", 1)[1].strip() if ":" in subj else subj
+                  fixes.append(f"- {text} (`{sha}`)")
+              else:
+                  text = subj.split(":", 1)[1].strip() if ":" in subj and lower.split(":", 1)[0].split("(")[0] in {"chore", "docs", "refactor", "perf", "ci", "style", "build"} else subj
+                  others.append(f"- {text} (`{sha}`)")
+
+          sections = []
+          if tag_msg and tag_msg.strip().lower() != f"tvh-tv {tag}".lower() and tag_msg.strip() != tag:
+              sections.append(tag_msg.strip())
+          if feats:
+              sections.append("### 新增功能\n" + "\n".join(feats))
+          if fixes:
+              sections.append("### 问题修复\n" + "\n".join(fixes))
+          if others:
+              sections.append("### 优化与其他\n" + "\n".join(others))
+          if prev_tag:
+              sections.append(f"完整改动对比：https://github.com/{repo}/compare/{prev_tag}...{tag}")
+
+          notes = "\n\n".join(sections).strip() or f"TvH-TV {tag}"
+          os.makedirs("dist", exist_ok=True)
+          with open("dist/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+          print(notes)
+          PY
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*.apk
-          generate_release_notes: true
+          body_path: dist/release-notes.md
