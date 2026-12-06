@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -49,6 +50,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -158,6 +161,18 @@ fun TvOsdOverlay(
                 .padding(horizontal = 22.dp, vertical = 18.dp),
         ) {
             EnigmaEpgOsd(state = state, actions = actions)
+        }
+
+        // 3b. Tvheadend DVR Recordings Playback Overlay
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.RECORDINGS,
+            enter = EpgEnter,
+            exit = EpgExit,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+        ) {
+            RecordingsOsd(state = state, actions = actions)
         }
 
         // 4. Right Floating Compact Menu (~26% width, left 72%+ TV clear)
@@ -590,6 +605,24 @@ private fun ProgramAlertCard(
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+
+        if (alert.isReminder) {
+            Spacer(Modifier.height(7.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                TvGlyph("bell", TvColors.Fav, Modifier.size(12.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "按 OK / 回车键立即切换到此频道",
+                    color = TvColors.Accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
         }
 
         if (alert.next != null) {
@@ -1210,6 +1243,7 @@ private fun EnigmaEpgOsd(
                                     program = p,
                                     isAiring = airing,
                                     isReminded = state.isReminded(p),
+                                    isRecorded = state.isDvrScheduled(p),
                                     airingProgress = progress,
                                     canFocus = detail == null,
                                     focusRequester = requester,
@@ -1258,13 +1292,17 @@ private fun EnigmaEpgOsd(
                             nowSec = state.clockEpochSec,
                             isTunedChannel = state.tuned?.id == station.id,
                             isReminded = state.isReminded(detail),
+                            isRecorded = state.isDvrScheduled(detail),
+                            canRecord = state.canDvrRecord(detail),
                             onBack = {
                                 suppressPreviewUntilRef[0] = System.currentTimeMillis() + 600L
                                 pendingChannelPreview = null
                                 actions.showEpgDetail(null)
                                 focusProgTrigger++
                             },
-                            onToggleReminder = { actions.toggleReminder(station, detail) },
+                            onSetAction = { remind, record ->
+                                actions.setProgramAction(station, detail, remind, record)
+                            },
                             onWatch = { actions.tune(station) },
                         )
                     }
@@ -1369,6 +1407,7 @@ private fun EpgProgramRow(
     program: Tvheadend.Program,
     isAiring: Boolean,
     isReminded: Boolean,
+    isRecorded: Boolean,
     airingProgress: Float,
     canFocus: Boolean,
     focusRequester: FocusRequester,
@@ -1455,20 +1494,18 @@ private fun EpgProgramRow(
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Medium,
             )
-        } else if (isReminded) {
+        } else if (isReminded || isRecorded) {
             Spacer(Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .clip(TvShapes.Track)
-                    .background(if (isFocused) TvColors.PillBg else Color(0x2AE8BE5A))
-                    .padding(horizontal = 5.dp, vertical = 1.5.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Text(
-                    text = "已预约",
-                    color = if (isFocused) TvColors.Text else TvColors.Fav,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Medium,
-                )
+                if (isReminded) {
+                    TvGlyph("bell", if (isFocused) TvColors.Text else TvColors.Fav, Modifier.size(13.dp))
+                }
+                if (isRecorded) {
+                    TvGlyph("record", if (isFocused) TvColors.Text else TvColors.Error, Modifier.size(12.dp))
+                }
             }
         }
     }
@@ -1481,11 +1518,15 @@ private fun EpgInlineDetail(
     nowSec: Long,
     isTunedChannel: Boolean,
     isReminded: Boolean,
+    isRecorded: Boolean,
+    canRecord: Boolean,
     onBack: () -> Unit,
-    onToggleReminder: () -> Unit,
+    onSetAction: (remind: Boolean, record: Boolean) -> Unit,
     onWatch: () -> Unit,
 ) {
-    val primaryReq = remember { FocusRequester() }
+    val remindReq = remember { FocusRequester() }
+    val recordReq = remember { FocusRequester() }
+    val bothReq = remember { FocusRequester() }
     val backReq = remember { FocusRequester() }
     val watchReq = remember { FocusRequester() }
     val isAiring = program.start <= nowSec && nowSec < program.end
@@ -1502,7 +1543,11 @@ private fun EpgInlineDetail(
     }
 
     LaunchedEffect(program.id) {
-        val targetReq = if (isUpcoming) primaryReq else backReq
+        val targetReq = when {
+            isUpcoming -> remindReq
+            isAiring && canRecord -> recordReq
+            else -> backReq
+        }
         repeat(10) {
             withFrameNanos { }
             val ok = runCatching {
@@ -1513,6 +1558,10 @@ private fun EpgInlineDetail(
             delay(28L)
         }
     }
+
+    val remindOnlyActive = isReminded && !isRecorded
+    val recordOnlyActive = isRecorded && !isReminded
+    val bothActive = isReminded && isRecorded
 
     Column(
         modifier = Modifier
@@ -1526,6 +1575,7 @@ private fun EpgInlineDetail(
                     .background(
                         when {
                             isAiring -> TvColors.ActiveBg
+                            isRecorded -> Color(0x2EF87171)
                             isReminded -> Color(0x2EE8BE5A)
                             isUpcoming -> Color(0x225FA8F5)
                             else -> TvColors.PillBg
@@ -1534,9 +1584,10 @@ private fun EpgInlineDetail(
                     .padding(horizontal = 7.dp, vertical = 2.5.dp),
             ) {
                 Text(
-                    text = if (isReminded && isUpcoming) "已预约 · $statusText" else statusText,
+                    text = statusText,
                     color = when {
                         isAiring -> TvColors.Accent
+                        isRecorded -> TvColors.Error
                         isReminded -> TvColors.Fav
                         isUpcoming -> TvColors.Accent
                         else -> TvColors.TextSub
@@ -1545,6 +1596,16 @@ private fun EpgInlineDetail(
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
+            }
+            if (isReminded || isRecorded) {
+                Spacer(Modifier.width(7.dp))
+                if (isReminded) {
+                    TvGlyph("bell", TvColors.Fav, Modifier.size(13.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
+                if (isRecorded) {
+                    TvGlyph("record", TvColors.Error, Modifier.size(12.dp))
+                }
             }
             Spacer(Modifier.width(10.dp))
             Text(
@@ -1568,7 +1629,7 @@ private fun EpgInlineDetail(
         Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
         Spacer(Modifier.height(8.dp))
         Text(
-            text = program.description.ifBlank { "该节目暂无详细简介，您可以预约开播提醒或返回节目单继续浏览。" },
+            text = program.description.ifBlank { "该节目暂无详细简介，可使用下方图标设置提醒或录制。" },
             color = if (program.description.isNotBlank()) TvColors.TextSub else TvColors.TextMuted,
             fontSize = 12.5.sp,
             lineHeight = 18.sp,
@@ -1580,26 +1641,303 @@ private fun EpgInlineDetail(
         Spacer(Modifier.height(10.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (isUpcoming) {
-                CompactPill(
-                    text = if (isReminded) "取消预约提醒" else "预约开播提醒",
-                    focusRequester = primaryReq,
-                    primary = !isReminded,
-                    onClick = onToggleReminder,
+                IconActionPill(
+                    icon = "bell",
+                    secondIcon = null,
+                    text = "提醒",
+                    active = remindOnlyActive,
+                    activeColor = TvColors.Fav,
+                    focusRequester = remindReq,
+                    onClick = { onSetAction(!remindOnlyActive, false) },
+                )
+                if (canRecord) {
+                    IconActionPill(
+                        icon = "record",
+                        secondIcon = null,
+                        text = "录制",
+                        active = recordOnlyActive,
+                        activeColor = TvColors.Error,
+                        focusRequester = recordReq,
+                        onClick = { onSetAction(false, !recordOnlyActive) },
+                    )
+                    IconActionPill(
+                        icon = "bell",
+                        secondIcon = "record",
+                        text = "提醒+录",
+                        active = bothActive,
+                        activeColor = TvColors.Accent,
+                        focusRequester = bothReq,
+                        onClick = { onSetAction(!bothActive, !bothActive) },
+                    )
+                }
+            } else if (isAiring && canRecord) {
+                IconActionPill(
+                    icon = "record",
+                    secondIcon = null,
+                    text = if (isRecorded) "停止录制" else "立即录制",
+                    active = isRecorded,
+                    activeColor = TvColors.Error,
+                    focusRequester = recordReq,
+                    onClick = { onSetAction(false, !isRecorded) },
                 )
             }
-            CompactPill("返回节目表", backReq, primary = !isUpcoming && isTunedChannel, onClick = onBack)
+            CompactPill("返回", backReq, primary = !isUpcoming && isTunedChannel && !canRecord, onClick = onBack)
             if (!isTunedChannel) {
                 CompactPill(
-                    text = if (isAiring) "立即观看 ${station.name}" else "切换至 ${station.name}",
+                    text = if (isAiring) "观看" else "切台",
                     focusRequester = watchReq,
                     primary = isAiring,
                     onClick = onWatch,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun IconActionPill(
+    icon: String,
+    secondIcon: String?,
+    text: String,
+    active: Boolean,
+    activeColor: Color,
+    focusRequester: FocusRequester,
+    onClick: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val bg = when {
+        isFocused -> TvColors.FocusBg
+        active -> activeColor.copy(alpha = 0.24f)
+        else -> TvColors.PillBg
+    }
+    val fg = when {
+        isFocused -> TvColors.Text
+        active -> activeColor
+        else -> TvColors.Text
+    }
+    val iconTint = when {
+        isFocused -> TvColors.Text
+        active -> activeColor
+        icon == "record" -> TvColors.Error
+        else -> TvColors.Fav
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .height(27.dp)
+            .clip(TvShapes.Compact)
+            .background(bg)
+            .focusRequester(focusRequester)
+            .onFocusChanged { isFocused = it.isFocused }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+    ) {
+        TvGlyph(icon, iconTint, Modifier.size(12.dp))
+        if (secondIcon != null) {
+            Spacer(Modifier.width(3.dp))
+            TvGlyph(
+                secondIcon,
+                if (isFocused) TvColors.Text else TvColors.Error,
+                Modifier.size(11.dp),
+            )
+        }
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = if (active || isFocused) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+// =============================================================================
+// 3b. Tvheadend DVR Recordings Playback Overlay
+// =============================================================================
+
+@Composable
+private fun RecordingsOsd(
+    state: TvUiState,
+    actions: TvActions,
+) {
+    val firstReq = remember { FocusRequester() }
+    val refreshReq = remember { FocusRequester() }
+    val entries = state.dvrEntries
+
+    LaunchedEffect(entries.size) {
+        withFrameNanos { }
+        val target = if (entries.isNotEmpty()) firstReq else refreshReq
+        runCatching { target.requestFocus() }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth(0.62f)
+            .widthIn(min = 440.dp, max = 600.dp)
+            .fillMaxHeight(0.68f)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp)
+                .background(TvColors.SurfaceHeader)
+                .padding(horizontal = 14.dp),
+        ) {
+            TvGlyph("dvr", TvColors.Accent, Modifier.size(15.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "录制回看",
+                color = TvColors.Text,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            CompactPill("刷新", refreshReq) { actions.refreshRecordings() }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
+
+        if (entries.isEmpty()) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(20.dp),
+            ) {
+                Text(
+                    text = if (state.loadingDvr) "正在读取 Tvheadend 录像列表…" else "暂无预约或已完成的录像（可在节目单详情中一键录制）",
+                    color = TvColors.TextMuted,
+                    fontSize = 12.5.sp,
+                )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) {
+                items(entries.size, key = { entries[it].uuid }, contentType = { "dvr_row" }) { idx ->
+                    val entry = entries[idx]
+                    RecordingRow(
+                        entry = entry,
+                        isPlaying = state.playingRecording?.uuid == entry.uuid,
+                        focusRequester = if (idx == 0) firstReq else null,
+                        onPlay = { actions.playRecording(entry) },
+                        onDelete = { actions.cancelRecording(entry) },
+                    )
+                }
+            }
+        }
+
+        Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(26.dp)
+                .padding(horizontal = 14.dp),
+        ) {
+            Text(
+                text = "OK 播放录像   ·   → 删除 / 取消录制   ·   返回 关闭",
+                color = TvColors.TextMuted,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RecordingRow(
+    entry: Tvheadend.DvrEntry,
+    isPlaying: Boolean,
+    focusRequester: FocusRequester?,
+    onPlay: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val timeText = remember(entry.start, entry.stop) {
+        if (entry.start > 0L) {
+            "${fmtDay.format(Date(entry.start * 1000L))} ${formatClock(entry.start)}–${formatClock(entry.stop)}"
+        } else ""
+    }
+    val statusLabel = when {
+        entry.recording -> "录制中"
+        entry.finished -> "已完成"
+        else -> "已预约"
+    }
+    val statusColor = when {
+        isFocused -> TvColors.Text
+        entry.recording -> TvColors.Error
+        entry.finished -> TvColors.Accent
+        else -> TvColors.Fav
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .clip(TvShapes.Compact)
+            .background(
+                when {
+                    isFocused -> TvColors.FocusBg
+                    isPlaying -> TvColors.ActiveBg
+                    else -> Color.Transparent
+                },
+            )
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { isFocused = it.isFocused }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown
+                    && (ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_RIGHT
+                        || ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DEL
+                        || ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_FORWARD_DEL)
+                ) {
+                    onDelete()
+                    true
+                } else false
+            }
+            .clickable(onClick = onPlay)
+            .padding(horizontal = 10.dp),
+    ) {
+        TvGlyph(
+            name = if (entry.recording) "record" else "dvr",
+            tint = statusColor,
+            modifier = Modifier.size(14.dp),
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = entry.title,
+                color = TvColors.Text,
+                fontSize = 13.sp,
+                fontWeight = if (isFocused || isPlaying) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(1.dp))
+            Text(
+                text = listOf(entry.channelName, timeText).filter { it.isNotEmpty() }.joinToString("  ·  "),
+                color = if (isFocused) TvColors.TextFocusSub else TvColors.TextMuted,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = statusLabel,
+            color = statusColor,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }
 
@@ -1675,6 +2013,18 @@ private fun RightMenuOsd(
                 label = "电子节目单",
                 onClick = { actions.openEpg(null) },
             )
+            if (state.hasTvheadend) {
+                val playableCount = remember(state.dvrEntries) {
+                    state.dvrEntries.count { it.finished || it.recording }
+                }
+                MenuRow(
+                    icon = "dvr",
+                    label = "录制回看",
+                    value = if (playableCount > 0) "$playableCount 条" else null,
+                    valueColor = TvColors.Accent,
+                    onClick = actions::openRecordings,
+                )
+            }
             MenuRow(
                 icon = "live",
                 label = "当前节目信息",
@@ -1770,13 +2120,22 @@ private fun RightMenuOsd(
                 onClick = { actions.cycleZapDirection(1) },
             )
             MenuRow(
+                icon = "recall",
+                label = "返回键切回",
+                value = if (state.backRecallEnabled) "开启" else "关闭",
+                valueColor = if (state.backRecallEnabled) TvColors.Accent else TvColors.TextMuted,
+                onLeft = actions::toggleBackRecall,
+                onRight = actions::toggleBackRecall,
+                onClick = actions::toggleBackRecall,
+            )
+            MenuRow(
                 icon = "sync",
                 label = "刷新频道与节目单",
                 onClick = actions::resyncServer,
             )
             MenuRow(
                 icon = "server",
-                label = "服务器设置",
+                label = "源与扫码配置",
                 onClick = { actions.setOsd(OsdMode.CONNECT) },
             )
         }
@@ -1852,132 +2211,239 @@ private fun ConnectCardOsd(
     var user by remember(state.savedUser) { mutableStateOf(state.savedUser) }
     var password by remember(state.savedPassword) { mutableStateOf(state.savedPassword) }
     var profile by remember(state.savedProfile) { mutableStateOf(state.savedProfile) }
+    var m3uUrl by remember(state.savedM3uUrl) { mutableStateOf(state.savedM3uUrl) }
+    var xmltvUrl by remember(state.savedXmltvUrl) { mutableStateOf(state.savedXmltvUrl) }
 
     val hostReq = remember { FocusRequester() }
     val userReq = remember { FocusRequester() }
     val passReq = remember { FocusRequester() }
     val profileReq = remember { FocusRequester() }
+    val m3uReq = remember { FocusRequester() }
+    val xmltvReq = remember { FocusRequester() }
     val submitReq = remember { FocusRequester() }
     val cancelReq = remember { FocusRequester() }
     val view = LocalView.current
 
-    // Auto-focus only on non-touch TV devices after window settles (prevents Android 16 IME race on phones)
+    val qrMatrix = remember(state.lanConfigUrl) {
+        state.lanConfigUrl?.let { QrCode.encode(it) }
+    }
+
+    // Focus the action button instead of a text field on TV so the IME keyboard doesn't cover the QR code
     LaunchedEffect(Unit) {
-        delay(150)
+        delay(120)
         withFrameNanos { }
         if (!view.isInTouchMode) {
-            runCatching { hostReq.requestFocus() }
+            runCatching { submitReq.requestFocus() }
         }
     }
 
     val submit = {
-        actions.submitConnection(address, user, password, profile)
+        actions.submitConnection(address, user, password, profile, m3uUrl, xmltvUrl)
     }
 
-    Column(
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
-            .widthIn(max = 412.dp)
+            .widthIn(max = if (qrMatrix != null) 660.dp else 420.dp)
             .fillMaxWidth()
             .clip(TvShapes.Panel)
             .background(TvColors.SurfaceSolid)
             .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 22.dp, vertical = 18.dp),
+            .padding(horizontal = 20.dp, vertical = 16.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Image(
-                painter = painterResource(id = R.drawable.tvh_icon),
-                contentDescription = null,
-                modifier = Modifier.size(28.dp),
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = "连接 Tvheadend",
-                color = TvColors.Text,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        TvFormField(
-            label = "服务器地址",
-            value = address,
-            placeholder = "192.168.1.100:9981",
-            onValueChange = { address = it },
-            focusRequester = hostReq,
-            keyboardType = KeyboardType.Uri,
-            imeAction = ImeAction.Next,
-            onImeAction = { runCatching { userReq.requestFocus() } },
-        )
-
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            Box(Modifier.weight(1f)) {
-                TvFormField(
-                    label = "用户名",
-                    value = user,
-                    placeholder = "可选",
-                    onValueChange = { user = it },
-                    focusRequester = userReq,
-                    imeAction = ImeAction.Next,
-                    onImeAction = { runCatching { passReq.requestFocus() } },
-                )
-            }
-            Box(Modifier.weight(1f)) {
-                TvFormField(
-                    label = "密码",
-                    value = password,
-                    placeholder = "可选",
-                    onValueChange = { password = it },
-                    focusRequester = passReq,
-                    isPassword = true,
-                    imeAction = ImeAction.Next,
-                    onImeAction = { runCatching { profileReq.requestFocus() } },
-                )
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
-        TvFormField(
-            label = "流配置",
-            value = profile,
-            placeholder = "pass",
-            onValueChange = { profile = it },
-            focusRequester = profileReq,
-            imeAction = ImeAction.Done,
-            onImeAction = submit,
-        )
-
-        if (!state.connectError.isNullOrEmpty()) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = state.connectError,
-                color = TvColors.Error,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        Spacer(Modifier.height(14.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth(),
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
         ) {
-            if (state.connected) {
-                ActionButton("取消", cancelReq, primary = false, width = 88.dp, onClick = actions::cancelConnection)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(
+                    painter = painterResource(id = R.drawable.tvh_icon),
+                    contentDescription = null,
+                    modifier = Modifier.size(26.dp),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "直播源与服务器配置",
+                    color = TvColors.Text,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
-            Spacer(Modifier.weight(1f))
-            ActionButton(
-                text = if (state.connecting) "连接中…" else "连接",
-                focusRequester = submitReq,
-                primary = true,
-                width = 112.dp,
-                onClick = submit,
+
+            Spacer(Modifier.height(10.dp))
+
+            TvFormField(
+                label = "Tvheadend 服务器（可选）",
+                value = address,
+                placeholder = "192.168.1.100:9981",
+                onValueChange = { address = it },
+                focusRequester = hostReq,
+                keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Next,
+                onImeAction = { runCatching { userReq.requestFocus() } },
             )
+
+            Spacer(Modifier.height(7.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Box(Modifier.weight(1f)) {
+                    TvFormField(
+                        label = "用户名",
+                        value = user,
+                        placeholder = "可选",
+                        onValueChange = { user = it },
+                        focusRequester = userReq,
+                        imeAction = ImeAction.Next,
+                        onImeAction = { runCatching { passReq.requestFocus() } },
+                    )
+                }
+                Box(Modifier.weight(1f)) {
+                    TvFormField(
+                        label = "密码",
+                        value = password,
+                        placeholder = "可选",
+                        onValueChange = { password = it },
+                        focusRequester = passReq,
+                        isPassword = true,
+                        imeAction = ImeAction.Next,
+                        onImeAction = { runCatching { profileReq.requestFocus() } },
+                    )
+                }
+                Box(Modifier.width(86.dp)) {
+                    TvFormField(
+                        label = "流配置",
+                        value = profile,
+                        placeholder = "pass",
+                        onValueChange = { profile = it },
+                        focusRequester = profileReq,
+                        imeAction = ImeAction.Next,
+                        onImeAction = { runCatching { m3uReq.requestFocus() } },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(7.dp))
+            TvFormField(
+                label = "外部 M3U 地址（可选）",
+                value = m3uUrl,
+                placeholder = "https://example.com/live.m3u",
+                onValueChange = { m3uUrl = it },
+                focusRequester = m3uReq,
+                keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Next,
+                onImeAction = { runCatching { xmltvReq.requestFocus() } },
+            )
+
+            Spacer(Modifier.height(7.dp))
+            TvFormField(
+                label = "外部 XMLTV EPG（可选，支持 .xml / .xml.gz）",
+                value = xmltvUrl,
+                placeholder = "https://example.com/epg.xml.gz",
+                onValueChange = { xmltvUrl = it },
+                focusRequester = xmltvReq,
+                keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Done,
+                onImeAction = submit,
+            )
+
+            if (!state.connectError.isNullOrEmpty()) {
+                Spacer(Modifier.height(7.dp))
+                Text(
+                    text = state.connectError,
+                    color = TvColors.Error,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (state.connected) {
+                    ActionButton("取消", cancelReq, primary = false, width = 84.dp, onClick = actions::cancelConnection)
+                }
+                Spacer(Modifier.weight(1f))
+                ActionButton(
+                    text = if (state.connecting) "连接中…" else "保存并连接",
+                    focusRequester = submitReq,
+                    primary = true,
+                    width = 114.dp,
+                    onClick = submit,
+                )
+            }
+        }
+
+        if (qrMatrix != null && state.lanConfigUrl != null) {
+            HairlineVertical(height = 220.dp, horizontalPadding = 18.dp)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.width(172.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(144.dp)
+                        .clip(TvShapes.Row)
+                        .background(Color.White)
+                        .padding(10.dp),
+                ) {
+                    QrCodeCanvas(matrix = qrMatrix, modifier = Modifier.fillMaxSize())
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "手机扫码配置",
+                    color = TvColors.Text,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = state.lanConfigUrl,
+                    color = TvColors.Accent,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "同局域网扫码免遥控输入",
+                    color = TvColors.TextMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QrCodeCanvas(
+    matrix: QrMatrix,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val n = matrix.size
+        if (n <= 0) return@Canvas
+        val cell = minOf(size.width, size.height) / n.toFloat()
+        val ox = (size.width - cell * n) / 2f
+        val oy = (size.height - cell * n) / 2f
+        val cellSize = Size(cell + 0.35f, cell + 0.35f)
+        for (y in 0 until n) {
+            for (x in 0 until n) {
+                if (matrix.get(x, y)) {
+                    drawRect(
+                        color = Color(0xFF0A101A),
+                        topLeft = Offset(ox + x * cell, oy + y * cell),
+                        size = cellSize,
+                    )
+                }
+            }
         }
     }
 }

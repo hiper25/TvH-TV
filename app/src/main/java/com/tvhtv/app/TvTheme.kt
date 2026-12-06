@@ -220,6 +220,53 @@ fun TvGlyph(
                 drawLine(tint, pt(17.5f, 9.5f), pt(20.8f, 9.5f), stroke.width, StrokeCap.Round)
                 drawLine(tint, pt(17.5f, 14.5f), pt(20.8f, 14.5f), stroke.width, StrokeCap.Round)
             }
+            "bell" -> {
+                path1.reset()
+                val b0 = pt(6f, 16.5f)
+                path1.moveTo(b0.x, b0.y)
+                path1.lineTo(pt(6f, 10.5f).x, pt(6f, 10.5f).y)
+                path1.cubicTo(
+                    pt(6f, 6.5f).x, pt(6f, 6.5f).y,
+                    pt(8.5f, 4.5f).x, pt(8.5f, 4.5f).y,
+                    pt(12f, 4.5f).x, pt(12f, 4.5f).y,
+                )
+                path1.cubicTo(
+                    pt(15.5f, 4.5f).x, pt(15.5f, 4.5f).y,
+                    pt(18f, 6.5f).x, pt(18f, 6.5f).y,
+                    pt(18f, 10.5f).x, pt(18f, 10.5f).y,
+                )
+                path1.lineTo(pt(18f, 16.5f).x, pt(18f, 16.5f).y)
+                drawPath(path1, tint, style = stroke)
+                drawLine(tint, pt(4.2f, 16.5f), pt(19.8f, 16.5f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(10.2f, 19.6f), pt(13.8f, 19.6f), stroke.width, StrokeCap.Round)
+            }
+            "record" -> {
+                drawCircle(tint, 8f * s, pt(12f, 12f), style = stroke)
+                drawCircle(tint, 4f * s, pt(12f, 12f), style = Fill)
+            }
+            "dvr" -> {
+                drawRoundRect(tint, pt(3f, 5.5f), Size(18f * s, 13f * s), CornerRadius(2.2f * s), style = stroke)
+                drawCircle(tint, 2.6f * s, pt(8.5f, 12f), style = stroke)
+                drawCircle(tint, 2.6f * s, pt(15.5f, 12f), style = stroke)
+                drawLine(tint, pt(8.5f, 14.6f), pt(15.5f, 14.6f), stroke.width, StrokeCap.Round)
+            }
+            "recall" -> {
+                path1.reset()
+                val r1 = pt(9f, 6.5f); val r2 = pt(4.5f, 10.5f); val r3 = pt(9f, 14.5f)
+                path1.moveTo(r1.x, r1.y); path1.lineTo(r2.x, r2.y); path1.lineTo(r3.x, r3.y)
+                drawPath(path1, tint, style = stroke)
+                drawLine(tint, pt(5f, 10.5f), pt(15.5f, 10.5f), stroke.width, StrokeCap.Round)
+                drawArc(
+                    color = tint,
+                    startAngle = -90f,
+                    sweepAngle = 180f,
+                    useCenter = false,
+                    topLeft = pt(12f, 10.5f),
+                    size = Size(7f * s, 7.5f * s),
+                    style = stroke,
+                )
+                drawLine(tint, pt(11f, 18f), pt(15.5f, 18f), stroke.width, StrokeCap.Round)
+            }
             "swap" -> {
                 drawLine(tint, pt(8f, 5f), pt(8f, 19f), stroke.width, StrokeCap.Round)
                 path1.reset()

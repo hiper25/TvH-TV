@@ -56,14 +56,57 @@ public final class Tvheadend {
     }
 
     public static final class Channel {
-        public final String id, number, name;
+        public final String id, number, name, streamUrl, tvgId;
         public final List<String> tags;
 
         Channel(String id, String number, String name, List<String> tags) {
+            this(id, number, name, tags, "", "");
+        }
+
+        public Channel(String id, String number, String name, List<String> tags, String streamUrl, String tvgId) {
             this.id = id;
             this.number = number;
             this.name = name;
             this.tags = Collections.unmodifiableList(new ArrayList<>(tags));
+            this.streamUrl = streamUrl == null ? "" : streamUrl;
+            this.tvgId = tvgId == null ? "" : tvgId;
+        }
+
+        public boolean isExternal() {
+            return !streamUrl.isEmpty();
+        }
+    }
+
+    public static final class DvrEntry {
+        public final String uuid, eventId, channelId, channelName, title, description, statusText;
+        public final long start, stop;
+        public final boolean recording, finished, scheduled;
+
+        public DvrEntry(
+                String uuid,
+                String eventId,
+                String channelId,
+                String channelName,
+                String title,
+                String description,
+                String statusText,
+                long start,
+                long stop,
+                boolean recording,
+                boolean finished,
+                boolean scheduled) {
+            this.uuid = uuid;
+            this.eventId = eventId;
+            this.channelId = channelId;
+            this.channelName = channelName;
+            this.title = title;
+            this.description = description;
+            this.statusText = statusText;
+            this.start = start;
+            this.stop = stop;
+            this.recording = recording;
+            this.finished = finished;
+            this.scheduled = scheduled;
         }
     }
 
@@ -215,6 +258,127 @@ public final class Tvheadend {
             }
         }
         throw new IOException("服务器未返回此频道的有效播放凭据，请检查服务器地址和反向代理配置");
+    }
+
+    List<DvrEntry> dvrEntries() throws IOException {
+        Map<String, DvrEntry> byUuid = new LinkedHashMap<>();
+        loadDvrGrid("api/dvr/entry/grid_upcoming", "读取预约录像", byUuid, false);
+        loadDvrGrid("api/dvr/entry/grid_finished", "读取已完成录像", byUuid, true);
+        return new ArrayList<>(byUuid.values());
+    }
+
+    private void loadDvrGrid(String path, String operation, Map<String, DvrEntry> out, boolean finishedGrid)
+            throws IOException {
+        JSONObject response;
+        try {
+            response = readJson(base.resolve(path + "?start=0&limit=200&sort=start&dir=DESC"), operation);
+        } catch (HttpFailure failure) {
+            if (failure.status == 403 || failure.unsupported()) return;
+            throw failure;
+        }
+        JSONArray rows = entries(response, operation);
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            String uuid = text(row, "uuid");
+            if (uuid.isEmpty() || !PATH_ID.matcher(uuid).matches() || out.containsKey(uuid)) continue;
+            String schedStatus = text(row, "sched_status").toLowerCase(Locale.ROOT);
+            String statusText = text(row, "status");
+            boolean isRec = "recording".equals(schedStatus);
+            boolean isFin = finishedGrid || "completed".equals(schedStatus);
+            boolean isSched = !isRec && !isFin && ("scheduled".equals(schedStatus) || !finishedGrid);
+            String broadcast = text(row, "broadcast");
+            if ("0".equals(broadcast)) broadcast = "";
+            String title = text(row, "disp_title");
+            if (title.isEmpty()) title = text(row, "title");
+            String desc = text(row, "disp_description");
+            if (desc.isEmpty()) desc = text(row, "disp_subtitle");
+            String chName = text(row, "channelname");
+            String chId = text(row, "channel");
+            long start = row.optLong("start", 0L);
+            long stop = row.optLong("stop", 0L);
+            out.put(uuid, new DvrEntry(
+                    uuid,
+                    broadcast,
+                    chId,
+                    chName,
+                    title.isEmpty() ? "未命名录像" : title,
+                    desc,
+                    statusText,
+                    start,
+                    stop,
+                    isRec,
+                    isFin,
+                    isSched));
+        }
+    }
+
+    String createDvrByEvent(String eventId) throws IOException {
+        if (eventId == null || !PATH_ID.matcher(eventId).matches()) {
+            throw new IOException("该节目来自外部 EPG，无法使用 Tvheadend 服务端录制");
+        }
+        URI uri = base.resolve("api/dvr/entry/create_by_event?event_id=" + encode(eventId) + "&config_uuid=");
+        JSONObject response = readJson(uri, "创建服务端录制");
+        JSONArray arr = response.optJSONArray("uuid");
+        if (arr != null && arr.length() > 0) {
+            return arr.optString(0, "");
+        }
+        return text(response, "uuid");
+    }
+
+    void cancelDvrEntry(String uuid) throws IOException {
+        if (uuid == null || !PATH_ID.matcher(uuid).matches()) {
+            throw new IOException("录像标识无效");
+        }
+        try {
+            request(base.resolve("api/dvr/entry/cancel?uuid=" + encode(uuid)), "取消服务端录制", JSON_LIMIT);
+        } catch (HttpFailure failure) {
+            if (failure.status == 400 || failure.unsupported()) {
+                request(base.resolve("api/dvr/entry/remove?uuid=" + encode(uuid)), "删除服务端录制", JSON_LIMIT);
+            } else {
+                throw failure;
+            }
+        }
+    }
+
+    Stream dvrStream(String uuid) throws IOException {
+        if (uuid == null || !PATH_ID.matcher(uuid).matches()) {
+            throw new IOException("录像标识无效，无法播放");
+        }
+        String path = "dvrfile/" + uuid;
+        URI direct = base.resolve(path);
+        URI playlist = base.resolve("play/ticket/" + path + "?playlist=m3u");
+        String content;
+        try {
+            content = request(playlist, "获取录像播放凭据", PLAYLIST_LIMIT);
+        } catch (HttpFailure failure) {
+            if (basicAuthorization == null && failure.unsupported()) return new Stream(direct);
+            throw failure;
+        }
+        for (String line : content.split("\\r?\\n")) {
+            line = line.trim();
+            if (line.isEmpty() || line.charAt(0) == '#' || line.charAt(0) == '\ufeff') continue;
+            try {
+                URI reference = new URI(line);
+                URI target = playlist.resolve(reference);
+                if (line.startsWith("dvrfile/")) target = base.resolve(reference);
+                if (!sameOrigin(direct, target) || target.getRawUserInfo() != null || target.getRawFragment() != null
+                        || !direct.getPath().equals(target.getPath())) continue;
+                String rawQuery = target.getRawQuery();
+                if (rawQuery == null) continue;
+                for (String parameter : rawQuery.split("&")) {
+                    if (!parameter.startsWith("ticket=")) continue;
+                    String ticket = URLDecoder.decode(parameter.substring(7), "UTF-8");
+                    if (TICKET.matcher(ticket).matches()) {
+                        return new Stream(URI.create(direct.toASCIIString() + "?ticket=" + ticket));
+                    }
+                }
+            } catch (URISyntaxException | IllegalArgumentException invalidUrl) {
+                // Continue looking for usable ticket URL
+            }
+        }
+        if (basicAuthorization == null) return new Stream(direct);
+        throw new IOException("服务器未返回录像的有效播放凭据");
     }
 
     private interface RowReader {

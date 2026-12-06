@@ -9,6 +9,7 @@ enum class OsdMode {
     INFOBAR,
     CHANNELS,
     EPG,
+    RECORDINGS,
     MENU,
     CONNECT,
 }
@@ -34,6 +35,7 @@ data class SubtitleOption(
 
 @Immutable
 data class ProgramAlert(
+    val channelId: String,
     val channelName: String,
     val channelNumber: String,
     val current: Tvheadend.Program,
@@ -45,11 +47,15 @@ data class ProgramAlert(
 data class TvUiState(
     val osd: OsdMode = OsdMode.NONE,
     val connected: Boolean = false,
+    val hasTvheadend: Boolean = false,
     val serverHost: String = "",
     val savedAddress: String = "",
     val savedUser: String = "",
     val savedPassword: String = "",
     val savedProfile: String = "pass",
+    val savedM3uUrl: String = "",
+    val savedXmltvUrl: String = "",
+    val lanConfigUrl: String? = null,
     val connecting: Boolean = false,
     val connectError: String? = null,
     val channels: List<Tvheadend.Channel> = emptyList(),
@@ -57,6 +63,9 @@ data class TvUiState(
     val filter: String = FILTER_ALL,
     val favorites: Set<String> = emptySet(),
     val reminders: Set<String> = emptySet(),
+    val dvrEntries: List<Tvheadend.DvrEntry> = emptyList(),
+    val loadingDvr: Boolean = false,
+    val playingRecording: Tvheadend.DvrEntry? = null,
     val guide: Map<String, List<Tvheadend.Program>> = emptyMap(),
     val guideOffset: Int = 0,
     val loadingGuide: Boolean = false,
@@ -71,6 +80,7 @@ data class TvUiState(
     val videoDecoderMode: Int = 0,
     val audioDecoderMode: Int = 0,
     val zapDirection: Int = ZAP_DOWN_NEXT,
+    val backRecallEnabled: Boolean = true,
     val streamMeta: String = "",
     val statusMessage: String? = null,
     val statusRetry: Boolean = false,
@@ -101,7 +111,7 @@ data class TvUiState(
         val ZAP_DIRECTION_LABELS = listOf("下键下一台", "上键下一台")
     }
 
-    fun favoriteKey(channel: Tvheadend.Channel): String = "$savedAddress|${channel.id}"
+    fun favoriteKey(channel: Tvheadend.Channel): String = "${savedAddress.ifEmpty { savedM3uUrl }}|${channel.id}"
 
     fun isFavorite(channel: Tvheadend.Channel?): Boolean =
         channel != null && connected && favorites.contains(favoriteKey(channel))
@@ -111,6 +121,20 @@ data class TvUiState(
 
     fun isReminded(program: Tvheadend.Program): Boolean =
         reminders.contains(reminderKey(program))
+
+    fun dvrEntryFor(program: Tvheadend.Program): Tvheadend.DvrEntry? =
+        dvrEntries.firstOrNull { entry ->
+            (entry.scheduled || entry.recording) && (
+                (entry.eventId.isNotEmpty() && entry.eventId == program.id)
+                    || (entry.channelId == program.channelId && kotlin.math.abs(entry.start - program.start) <= 120L)
+                )
+        }
+
+    fun isDvrScheduled(program: Tvheadend.Program): Boolean =
+        dvrEntryFor(program) != null
+
+    fun canDvrRecord(program: Tvheadend.Program): Boolean =
+        hasTvheadend && !program.id.startsWith("xmltv_") && program.id.all { it.isDigit() }
 
     fun categories(): List<Pair<String, String>> {
         val map = LinkedHashMap<String, String>()
@@ -148,12 +172,17 @@ interface TvActions {
     fun selectFilter(filter: String)
     fun tune(channel: Tvheadend.Channel)
     fun toggleFavorite(channel: Tvheadend.Channel)
-    fun toggleReminder(channel: Tvheadend.Channel, program: Tvheadend.Program)
+    fun setProgramAction(channel: Tvheadend.Channel, program: Tvheadend.Program, remind: Boolean, record: Boolean)
     fun openEpg(channelId: String?)
     fun selectEpgChannel(channelId: String)
     fun shiftGuideDay(delta: Int)
     fun refreshGuide()
     fun showEpgDetail(program: Tvheadend.Program?)
+    fun openRecordings()
+    fun refreshRecordings()
+    fun playRecording(entry: Tvheadend.DvrEntry)
+    fun cancelRecording(entry: Tvheadend.DvrEntry)
+    fun stopRecordingPlayback()
     fun cycleRatio(delta: Int)
     fun cycleAudio(delta: Int)
     fun cycleSubtitle(delta: Int)
@@ -162,9 +191,17 @@ interface TvActions {
     fun cycleVideoDecoderMode(delta: Int)
     fun cycleAudioDecoderMode(delta: Int)
     fun cycleZapDirection(delta: Int)
+    fun toggleBackRecall()
     fun resyncServer()
     fun retryPlayback()
-    fun submitConnection(address: String, user: String, password: String, profile: String)
+    fun submitConnection(
+        address: String,
+        user: String,
+        password: String,
+        profile: String,
+        m3uUrl: String,
+        xmltvUrl: String,
+    )
     fun cancelConnection()
     fun showNotice(message: String)
 }

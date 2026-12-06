@@ -88,12 +88,15 @@ class MainActivity : ComponentActivity(), TvActions {
 
     private var config: Tvheadend.Config? = null
     private var server: Tvheadend? = null
+    private var lanConfigServer: LanConfigServer? = null
+    private var previousChannel: Tvheadend.Channel? = null
     private var guideUntilSec: Long = 0L
     private var digits: String = ""
     private var lastBackMs: Long = 0L
     private var connectionRequest: Int = 0
     private var playbackRequest: Int = 0
     private var guideRequest: Int = 0
+    private var dvrRequest: Int = 0
     private var resumed: Boolean = false
 
     private var uiState by mutableStateOf(TvUiState())
@@ -135,6 +138,7 @@ class MainActivity : ComponentActivity(), TvActions {
                         if (key in st.reminders && p.start <= now && now < p.start + 120L) {
                             firedKey = key
                             firedAlert = ProgramAlert(
+                                channelId = ch.id,
                                 channelName = ch.name,
                                 channelNumber = ch.number,
                                 current = p,
@@ -171,6 +175,7 @@ class MainActivity : ComponentActivity(), TvActions {
                         nextState = nextState.copy(
                             clockEpochSec = now,
                             programAlert = ProgramAlert(
+                                channelId = tuned.id,
                                 channelName = tuned.name,
                                 channelNumber = tuned.number,
                                 current = curProg,
@@ -185,7 +190,7 @@ class MainActivity : ComponentActivity(), TvActions {
             if (nextState !== st) {
                 uiState = nextState
             }
-            if (server != null && guideUntilSec > 0L && now >= guideUntilSec && !uiState.loadingGuide) {
+            if ((server != null || uiState.savedXmltvUrl.isNotEmpty()) && guideUntilSec > 0L && now >= guideUntilSec && !uiState.loadingGuide) {
                 loadGuide()
             }
             uiHandler.postDelayed(this, 10_000L)
@@ -207,6 +212,8 @@ class MainActivity : ComponentActivity(), TvActions {
         val savedUser = prefs.getString("user", "").orEmpty()
         val savedPassword = prefs.getString("password", "").orEmpty()
         val savedProfile = prefs.getString("profile", "pass").orEmpty().ifBlank { "pass" }
+        val savedM3uUrl = prefs.getString("m3u_url", "").orEmpty()
+        val savedXmltvUrl = prefs.getString("xmltv_url", "").orEmpty()
         val savedDeinterlace = prefs.getInt("deinterlace", BroadcastVideo.DEINTERLACE_AUTO)
             .coerceIn(0, TvUiState.DEINTERLACE_LABELS.lastIndex)
         val savedHdrMode = prefs.getInt("hdr_mode", BroadcastVideo.HDR_AUTO)
@@ -217,6 +224,7 @@ class MainActivity : ComponentActivity(), TvActions {
             .coerceIn(0, TvUiState.AUDIO_DECODER_LABELS.lastIndex)
         val savedZapDirection = prefs.getInt("zap_direction", TvUiState.ZAP_DOWN_NEXT)
             .coerceIn(0, TvUiState.ZAP_DIRECTION_LABELS.lastIndex)
+        val savedBackRecall = prefs.getBoolean("back_recall_enabled", true)
         subtitlesEnabled = prefs.getBoolean("subtitles_enabled", true)
         interlacedChannelKeys.clear()
         interlacedChannelKeys.addAll(prefs.getStringSet("interlaced_channels", emptySet()).orEmpty())
@@ -229,18 +237,22 @@ class MainActivity : ComponentActivity(), TvActions {
             }
             .toSet()
 
+        val hasAnySource = savedAddress.isNotEmpty() || savedM3uUrl.isNotEmpty()
         uiState = TvUiState(
-            osd = if (savedAddress.isEmpty()) OsdMode.CONNECT else OsdMode.NONE,
+            osd = if (hasAnySource) OsdMode.NONE else OsdMode.CONNECT,
             savedAddress = savedAddress,
             savedUser = savedUser,
             savedPassword = savedPassword,
             savedProfile = savedProfile,
+            savedM3uUrl = savedM3uUrl,
+            savedXmltvUrl = savedXmltvUrl,
             ratioIndex = 0,
             deinterlaceMode = savedDeinterlace,
             hdrMode = savedHdrMode,
             videoDecoderMode = savedVideoDecoderMode,
             audioDecoderMode = savedAudioDecoderMode,
             zapDirection = savedZapDirection,
+            backRecallEnabled = savedBackRecall,
             favorites = savedFavs,
             reminders = savedReminders,
             clockEpochSec = nowSec,
@@ -273,12 +285,17 @@ class MainActivity : ComponentActivity(), TvActions {
 
         window.decorView.post { hideSystemBars() }
 
-        if (savedAddress.isNotEmpty()) {
-            try {
-                connect(Tvheadend.Config(savedAddress, savedUser, savedPassword, savedProfile))
-            } catch (_: IllegalArgumentException) {
+        if (hasAnySource) {
+            val candidate = if (savedAddress.isNotEmpty()) {
+                runCatching { Tvheadend.Config(savedAddress, savedUser, savedPassword, savedProfile) }.getOrNull()
+            } else null
+            if (candidate != null || savedM3uUrl.isNotEmpty()) {
+                connect(candidate, savedM3uUrl, savedXmltvUrl)
+            } else {
                 setOsd(OsdMode.CONNECT)
             }
+        } else {
+            startLanConfigServer()
         }
     }
 
@@ -286,7 +303,10 @@ class MainActivity : ComponentActivity(), TvActions {
         super.onResume()
         resumed = true
         window.decorView.post { hideSystemBars() }
-        if (server != null && uiState.tuned != null && player == null) startStream()
+        if (uiState.osd == OsdMode.CONNECT) startLanConfigServer()
+        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && player == null) {
+            startStream()
+        }
         uiHandler.removeCallbacks(tickerTask)
         uiHandler.post(tickerTask)
     }
@@ -295,10 +315,12 @@ class MainActivity : ComponentActivity(), TvActions {
         super.onStop()
         resumed = false
         uiHandler.removeCallbacks(tickerTask)
+        stopLanConfigServer()
         releasePlayer()
     }
 
     override fun onDestroy() {
+        stopLanConfigServer()
         uiHandler.removeCallbacksAndMessages(null)
         worker.shutdownNow()
         super.onDestroy()
@@ -406,7 +428,11 @@ class MainActivity : ComponentActivity(), TvActions {
         if (mode != OsdMode.NONE) {
             uiHandler.removeCallbacks(hideProgramAlertTask)
         }
-        if (uiState.osd == OsdMode.CONNECT && mode != OsdMode.CONNECT) hideKeyboard()
+        val wasConnect = uiState.osd == OsdMode.CONNECT
+        if (wasConnect && mode != OsdMode.CONNECT) {
+            hideKeyboard()
+            stopLanConfigServer()
+        }
         uiState = uiState.copy(
             osd = mode,
             epgDetail = if (mode != OsdMode.EPG) null else uiState.epgDetail,
@@ -414,7 +440,9 @@ class MainActivity : ComponentActivity(), TvActions {
             programAlert = if (mode != OsdMode.NONE) null else uiState.programAlert,
             clockEpochSec = epochSec(),
         )
-        if (mode == OsdMode.INFOBAR) {
+        if (mode == OsdMode.CONNECT) {
+            startLanConfigServer()
+        } else if (mode == OsdMode.INFOBAR) {
             uiHandler.postDelayed(hideInfobarTask, INFOBAR_TIMEOUT_MS)
         }
     }
@@ -424,7 +452,15 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun tune(channel: Tvheadend.Channel) {
-        val changed = uiState.tuned?.id != channel.id
+        tuneInternal(channel, showInfobar = true)
+    }
+
+    private fun tuneInternal(channel: Tvheadend.Channel, showInfobar: Boolean) {
+        val prev = uiState.tuned
+        val changed = prev?.id != channel.id || uiState.playingRecording != null
+        if (prev != null && prev.id != channel.id) {
+            previousChannel = prev
+        }
         if (changed) {
             failedAudioSigs.clear()
             lastObservedChannelId = channel.id
@@ -436,17 +472,18 @@ class MainActivity : ComponentActivity(), TvActions {
         playerView?.resizeMode = RESIZE_MODES[targetRatio]
         uiState = uiState.copy(
             tuned = channel,
+            playingRecording = null,
             ratioIndex = targetRatio,
             programAlert = null,
             streamMeta = if (changed) "" else uiState.streamMeta,
             audioOptions = if (changed) emptyList() else uiState.audioOptions,
             subtitleOptions = if (changed) emptyList() else uiState.subtitleOptions,
         )
-        if (server != null) {
+        if (uiState.connected) {
             prefs.edit().putString("channel", channel.id).apply()
             if (changed || player == null || player?.playerError != null) startStream()
         }
-        setOsd(OsdMode.INFOBAR)
+        if (showInfobar) setOsd(OsdMode.INFOBAR)
     }
 
     override fun toggleFavorite(channel: Tvheadend.Channel) {
@@ -460,16 +497,146 @@ class MainActivity : ComponentActivity(), TvActions {
         showNotice(if (added) "已收藏 ${channel.name}" else "已取消收藏 ${channel.name}")
     }
 
-    override fun toggleReminder(channel: Tvheadend.Channel, program: Tvheadend.Program) {
-        val key = uiState.reminderKey(program)
-        val next = uiState.reminders.toMutableSet()
-        val added = next.add(key)
-        if (!added) next.remove(key)
-        prefs.edit().putStringSet("reminders", next.toSet()).apply()
-        uiState = uiState.copy(reminders = next.toSet())
-        val cal = Calendar.getInstance().apply { timeInMillis = program.start * 1000L }
-        val hhmm = String.format(Locale.CHINA, "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
-        showNotice(if (added) "已预约 $hhmm ${program.title}" else "已取消预约 ${program.title}")
+    override fun setProgramAction(
+        channel: Tvheadend.Channel,
+        program: Tvheadend.Program,
+        remind: Boolean,
+        record: Boolean,
+    ) {
+        val st = uiState
+        val key = st.reminderKey(program)
+        val nextRem = st.reminders.toMutableSet()
+        if (remind) nextRem.add(key) else nextRem.remove(key)
+        if (nextRem != st.reminders) {
+            prefs.edit().putStringSet("reminders", nextRem.toSet()).apply()
+            uiState = uiState.copy(reminders = nextRem.toSet())
+        }
+
+        val existingDvr = st.dvrEntryFor(program)
+        val wantsRecord = record && st.canDvrRecord(program)
+        val activeServer = server
+
+        if (wantsRecord && existingDvr == null && activeServer != null) {
+            val label = if (remind) "已预约开播提醒并录制 ${program.title}" else "已提交服务端录制 ${program.title}"
+            worker.execute {
+                try {
+                    activeServer.createDvrByEvent(program.id)
+                    uiHandler.post {
+                        if (isDestroyed) return@post
+                        showNotice(label)
+                        refreshRecordings()
+                    }
+                } catch (e: Exception) {
+                    uiHandler.post {
+                        if (!isDestroyed) showNotice(e.message ?: "服务端录制失败")
+                    }
+                }
+            }
+        } else if (!record && existingDvr != null && activeServer != null) {
+            worker.execute {
+                try {
+                    activeServer.cancelDvrEntry(existingDvr.uuid)
+                    uiHandler.post {
+                        if (isDestroyed) return@post
+                        showNotice(if (remind) "已取消录制，保留开播提醒" else "已取消预约与录制")
+                        refreshRecordings()
+                    }
+                } catch (e: Exception) {
+                    uiHandler.post {
+                        if (!isDestroyed) showNotice(e.message ?: "取消录制失败")
+                    }
+                }
+            }
+        } else {
+            val msg = when {
+                remind && existingDvr != null -> "已设为提醒并录制 ${program.title}"
+                remind -> "已预约开播提醒 ${program.title}"
+                existingDvr != null -> "仅保留服务端录制 ${program.title}"
+                else -> "已取消预约 ${program.title}"
+            }
+            showNotice(msg)
+        }
+    }
+
+    override fun openRecordings() {
+        if (server == null) {
+            showNotice("录制回看需要连接 Tvheadend 服务器")
+            return
+        }
+        setOsd(OsdMode.RECORDINGS)
+        refreshRecordings()
+    }
+
+    override fun refreshRecordings() {
+        val activeServer = server ?: return
+        val req = ++dvrRequest
+        uiState = uiState.copy(loadingDvr = true)
+        worker.execute {
+            try {
+                val entries = activeServer.dvrEntries()
+                uiHandler.post {
+                    if (req != dvrRequest || isDestroyed) return@post
+                    uiState = uiState.copy(dvrEntries = entries, loadingDvr = false)
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    if (req != dvrRequest || isDestroyed) return@post
+                    uiState = uiState.copy(loadingDvr = false)
+                    if (uiState.osd == OsdMode.RECORDINGS) {
+                        showNotice(e.message ?: "读取录制列表失败")
+                    }
+                }
+            }
+        }
+    }
+
+    override fun playRecording(entry: Tvheadend.DvrEntry) {
+        if (server == null) return
+        if (!entry.finished && !entry.recording) {
+            showNotice("该节目尚未开始录制")
+            return
+        }
+        uiState = uiState.copy(
+            playingRecording = entry,
+            streamMeta = "",
+            audioOptions = emptyList(),
+            subtitleOptions = emptyList(),
+        )
+        setOsd(OsdMode.NONE)
+        startStream()
+        showNotice("正在播放录像：${entry.title}（←/→ 快进退 · 返回 回到直播）")
+    }
+
+    override fun cancelRecording(entry: Tvheadend.DvrEntry) {
+        val activeServer = server ?: return
+        worker.execute {
+            try {
+                activeServer.cancelDvrEntry(entry.uuid)
+                uiHandler.post {
+                    if (isDestroyed) return@post
+                    if (uiState.playingRecording?.uuid == entry.uuid) {
+                        stopRecordingPlayback()
+                    }
+                    showNotice("已删除录像：${entry.title}")
+                    refreshRecordings()
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    if (!isDestroyed) showNotice(e.message ?: "删除录像失败")
+                }
+            }
+        }
+    }
+
+    override fun stopRecordingPlayback() {
+        if (uiState.playingRecording == null) return
+        uiState = uiState.copy(playingRecording = null)
+        if (uiState.tuned != null) {
+            startStream()
+            showNotice("已返回直播：${uiState.tuned?.name.orEmpty()}")
+        } else {
+            releasePlayer()
+        }
     }
 
     override fun openEpg(channelId: String?) {
@@ -480,7 +647,7 @@ class MainActivity : ComponentActivity(), TvActions {
             epgDetail = null,
         )
         setOsd(OsdMode.EPG)
-        if (server != null && (uiState.guide.isEmpty() || guideUntilSec == 0L)) {
+        if ((server != null || uiState.savedXmltvUrl.isNotEmpty()) && (uiState.guide.isEmpty() || guideUntilSec == 0L)) {
             loadGuide()
         }
     }
@@ -576,7 +743,7 @@ class MainActivity : ComponentActivity(), TvActions {
         val next = (uiState.deinterlaceMode + delta + size) % size
         prefs.edit().putInt("deinterlace", next).apply()
         uiState = uiState.copy(deinterlaceMode = next)
-        if (server != null && uiState.tuned != null && resumed) {
+        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && resumed) {
             startStream()
         }
         showNotice("反交错：${TvUiState.DEINTERLACE_LABELS[next]}")
@@ -587,7 +754,7 @@ class MainActivity : ComponentActivity(), TvActions {
         val next = (uiState.hdrMode + delta + size) % size
         prefs.edit().putInt("hdr_mode", next).apply()
         uiState = uiState.copy(hdrMode = next)
-        if (server != null && uiState.tuned != null && resumed) {
+        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && resumed) {
             startStream()
         }
         showNotice("HDR 输出：${TvUiState.HDR_LABELS[next]}")
@@ -598,7 +765,7 @@ class MainActivity : ComponentActivity(), TvActions {
         val next = (uiState.videoDecoderMode + delta + size) % size
         prefs.edit().putInt("video_decoder_mode", next).apply()
         uiState = uiState.copy(videoDecoderMode = next, streamMeta = "")
-        if (server != null && uiState.tuned != null && resumed) {
+        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && resumed) {
             startStream()
         }
         showNotice("视频解码：${TvUiState.VIDEO_DECODER_LABELS[next]}")
@@ -610,7 +777,7 @@ class MainActivity : ComponentActivity(), TvActions {
         prefs.edit().putInt("audio_decoder_mode", next).apply()
         failedAudioSigs.clear()
         uiState = uiState.copy(audioDecoderMode = next)
-        if (server != null && uiState.tuned != null && resumed) {
+        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && resumed) {
             startStream()
         }
         showNotice("音频解码：${TvUiState.AUDIO_DECODER_LABELS[next]}")
@@ -624,11 +791,20 @@ class MainActivity : ComponentActivity(), TvActions {
         showNotice("上下键换台：${TvUiState.ZAP_DIRECTION_LABELS[next]}")
     }
 
+    override fun toggleBackRecall() {
+        val next = !uiState.backRecallEnabled
+        prefs.edit().putBoolean("back_recall_enabled", next).apply()
+        uiState = uiState.copy(backRecallEnabled = next)
+        showNotice(if (next) "返回键切回上一台：已开启" else "返回键切回上一台：已关闭")
+    }
+
     override fun resyncServer() {
         val cfg = config
-        if (cfg != null) {
+        val m3u = uiState.savedM3uUrl
+        val xmltv = uiState.savedXmltvUrl
+        if (cfg != null || m3u.isNotEmpty()) {
             setOsd(OsdMode.NONE)
-            connect(cfg)
+            connect(cfg, m3u, xmltv)
         } else {
             setOsd(OsdMode.CONNECT)
         }
@@ -638,18 +814,84 @@ class MainActivity : ComponentActivity(), TvActions {
         startStream()
     }
 
-    override fun submitConnection(address: String, user: String, password: String, profile: String) {
+    override fun submitConnection(
+        address: String,
+        user: String,
+        password: String,
+        profile: String,
+        m3uUrl: String,
+        xmltvUrl: String,
+    ) {
+        val trimmedAddr = address.trim()
+        val trimmedM3u = m3uUrl.trim()
+        val trimmedXmltv = xmltvUrl.trim()
+        if (trimmedAddr.isEmpty() && trimmedM3u.isEmpty()) {
+            uiState = uiState.copy(connectError = "请至少填写 Tvheadend 地址或外部 M3U 地址")
+            return
+        }
         try {
-            val candidate = Tvheadend.Config(address, user, password, profile)
-            connect(candidate)
+            val candidate = if (trimmedAddr.isNotEmpty()) {
+                Tvheadend.Config(trimmedAddr, user, password, profile)
+            } else null
+            val normM3u = if (trimmedM3u.isNotEmpty()) ExternalSources.normalizeUrl(trimmedM3u) else ""
+            val normXmltv = if (trimmedXmltv.isNotEmpty()) ExternalSources.normalizeUrl(trimmedXmltv) else ""
+            connect(candidate, normM3u, normXmltv)
         } catch (ex: IllegalArgumentException) {
             uiState = uiState.copy(connectError = ex.message)
         }
     }
 
     override fun cancelConnection() {
-        if (server != null) setOsd(OsdMode.NONE)
+        if (uiState.connected) setOsd(OsdMode.NONE)
         else finish()
+    }
+
+    private fun startLanConfigServer() {
+        if (lanConfigServer == null) {
+            lanConfigServer = LanConfigServer(
+                currentConfigProvider = {
+                    val st = uiState
+                    LanConfigServer.ConfigSnapshot(
+                        address = st.savedAddress,
+                        user = st.savedUser,
+                        password = st.savedPassword,
+                        profile = st.savedProfile,
+                        m3uUrl = st.savedM3uUrl,
+                        xmltvUrl = st.savedXmltvUrl,
+                    )
+                },
+                onApplyConfig = { snap ->
+                    uiHandler.post {
+                        if (!isDestroyed) {
+                            submitConnection(
+                                address = snap.address,
+                                user = snap.user,
+                                password = snap.password,
+                                profile = snap.profile,
+                                m3uUrl = snap.m3uUrl,
+                                xmltvUrl = snap.xmltvUrl,
+                            )
+                        }
+                    }
+                },
+            )
+        }
+        val srv = lanConfigServer ?: return
+        worker.execute {
+            val url = srv.start()
+            uiHandler.post {
+                if (!isDestroyed && uiState.osd == OsdMode.CONNECT) {
+                    uiState = uiState.copy(lanConfigUrl = url)
+                }
+            }
+        }
+    }
+
+    private fun stopLanConfigServer() {
+        lanConfigServer?.stop()
+        if (uiState.lanConfigUrl != null) {
+            uiState = uiState.copy(lanConfigUrl = null)
+        }
     }
 
     override fun showNotice(message: String) {
@@ -660,25 +902,39 @@ class MainActivity : ComponentActivity(), TvActions {
     // Tvheadend Connection, Streaming & EPG
     // =========================================================================
 
-    private fun connect(candidate: Tvheadend.Config) {
+    private fun connect(candidate: Tvheadend.Config?, m3uUrl: String, xmltvUrl: String) {
         hideKeyboard()
         val req = ++connectionRequest
         uiState = uiState.copy(
             connecting = true,
             connectError = null,
-            statusMessage = if (uiState.osd != OsdMode.CONNECT) "正在连接 Tvheadend…" else uiState.statusMessage,
+            statusMessage = if (uiState.osd != OsdMode.CONNECT) "正在加载频道列表…" else uiState.statusMessage,
             statusRetry = false,
         )
 
-        val source = Tvheadend(candidate)
+        val source = candidate?.let { Tvheadend(it) }
         worker.execute {
             try {
-                val available = source.channels()
+                val combined = ArrayList<Tvheadend.Channel>(128)
+                var m3uWarn: String? = null
+                if (source != null) {
+                    combined.addAll(source.channels())
+                }
+                if (m3uUrl.isNotEmpty()) {
+                    try {
+                        val m3uChans = ExternalSources.fetchM3uChannels(m3uUrl, startNumber = combined.size + 1)
+                        combined.addAll(m3uChans)
+                    } catch (e: Exception) {
+                        if (source == null) throw e
+                        m3uWarn = "外部 M3U 加载失败：${e.message ?: "网络错误"}"
+                    }
+                }
                 uiHandler.post {
                     if (req != connectionRequest || isDestroyed) return@post
-                    val sameServer = config != null && config?.address == candidate.address
+                    val sameSource = (config?.address ?: "") == (candidate?.address ?: "")
+                        && uiState.savedM3uUrl == m3uUrl
                     val currentTuned = uiState.tuned
-                    val preferredId = if (sameServer && currentTuned != null) {
+                    val preferredId = if (sameSource && currentTuned != null) {
                         currentTuned.id
                     } else {
                         prefs.getString("channel", "").orEmpty()
@@ -687,31 +943,48 @@ class MainActivity : ComponentActivity(), TvActions {
                     releasePlayer()
                     config = candidate
                     server = source
-                    val selected = available.firstOrNull { it.id == preferredId } ?: available.firstOrNull()
+                    previousChannel = null
+                    val selected = combined.firstOrNull { it.id == preferredId } ?: combined.firstOrNull()
 
+                    val savedAddr = candidate?.address.orEmpty()
+                    val savedUsr = candidate?.user.orEmpty()
+                    val savedPwd = candidate?.password.orEmpty()
+                    val savedProf = candidate?.profile ?: "pass"
                     prefs.edit()
-                        .putString("address", candidate.address)
-                        .putString("user", candidate.user)
-                        .putString("password", candidate.password)
-                        .putString("profile", candidate.profile)
+                        .putString("address", savedAddr)
+                        .putString("user", savedUsr)
+                        .putString("password", savedPwd)
+                        .putString("profile", savedProf)
+                        .putString("m3u_url", m3uUrl)
+                        .putString("xmltv_url", xmltvUrl)
                         .apply()
 
                     guideUntilSec = 0L
                     failedAudioSigs.clear()
-                    val selectedRatio = selected?.let { loadChannelRatio(it.id, candidate.address) } ?: 0
+                    val ratioScope = savedAddr.ifEmpty { m3uUrl }
+                    val selectedRatio = selected?.let { loadChannelRatio(it.id, ratioScope) } ?: 0
                     playerView?.resizeMode = RESIZE_MODES[selectedRatio]
-                    val host = Uri.parse(candidate.address).host.orEmpty()
+                    val host = when {
+                        savedAddr.isNotEmpty() -> Uri.parse(savedAddr).host.orEmpty()
+                        m3uUrl.isNotEmpty() -> Uri.parse(m3uUrl).host.orEmpty().ifEmpty { "外部 M3U" }
+                        else -> ""
+                    }
                     uiState = uiState.copy(
                         connected = true,
+                        hasTvheadend = source != null,
                         connecting = false,
                         connectError = null,
                         serverHost = host,
-                        savedAddress = candidate.address,
-                        savedUser = candidate.user,
-                        savedPassword = candidate.password,
-                        savedProfile = candidate.profile,
-                        channels = available,
+                        savedAddress = savedAddr,
+                        savedUser = savedUsr,
+                        savedPassword = savedPwd,
+                        savedProfile = savedProf,
+                        savedM3uUrl = m3uUrl,
+                        savedXmltvUrl = xmltvUrl,
+                        channels = combined,
                         tuned = selected,
+                        playingRecording = null,
+                        dvrEntries = if (source == null) emptyList() else uiState.dvrEntries,
                         ratioIndex = selectedRatio,
                         filter = TvUiState.FILTER_ALL,
                         guide = emptyMap(),
@@ -721,24 +994,25 @@ class MainActivity : ComponentActivity(), TvActions {
                         streamMeta = "",
                         audioOptions = emptyList(),
                         subtitleOptions = emptyList(),
-                        statusMessage = if (selected == null) "服务器没有可用频道" else null,
+                        statusMessage = if (selected == null) "没有可用频道" else null,
                         statusRetry = false,
                     )
 
                     loadGuide()
+                    if (source != null) refreshRecordings()
                     if (selected != null) {
                         setOsd(OsdMode.INFOBAR)
                         startStream()
                     } else {
                         setOsd(OsdMode.NONE)
                     }
-                    showNotice("已加载 ${available.size} 个频道")
+                    showNotice(m3uWarn ?: "已加载 ${combined.size} 个频道")
                 }
             } catch (e: Exception) {
                 uiHandler.post {
                     if (req != connectionRequest || isDestroyed) return@post
                     val msg = e.message ?: "连接失败"
-                    if (uiState.osd == OsdMode.CONNECT || server == null) {
+                    if (uiState.osd == OsdMode.CONNECT || !uiState.connected) {
                         uiState = uiState.copy(
                             osd = OsdMode.CONNECT,
                             connecting = false,
@@ -746,6 +1020,7 @@ class MainActivity : ComponentActivity(), TvActions {
                             statusMessage = null,
                             statusRetry = false,
                         )
+                        startLanConfigServer()
                     } else {
                         uiState = uiState.copy(connecting = false, statusMessage = null, statusRetry = false)
                         showNotice(msg)
@@ -757,24 +1032,40 @@ class MainActivity : ComponentActivity(), TvActions {
 
     private fun startStream() {
         releasePlayer()
-        val active = server ?: return
-        val ch = uiState.tuned ?: return
         if (!resumed) return
+        val rec = uiState.playingRecording
+        val ch = uiState.tuned
+        if (rec == null && ch == null) return
 
         val gen = playbackRequest
         uiState = uiState.copy(statusMessage = "正在缓冲…", statusRetry = false)
         worker.execute {
             try {
-                val stream = active.stream(ch)
+                val stream: Tvheadend.Stream
+                val streamKeyId: String
+                if (rec != null) {
+                    val active = server ?: throw IllegalStateException("未连接 Tvheadend 服务器")
+                    stream = active.dvrStream(rec.uuid)
+                    streamKeyId = "dvr_${rec.uuid}"
+                } else if (ch != null && ch.isExternal()) {
+                    stream = Tvheadend.Stream(java.net.URI.create(ch.streamUrl))
+                    streamKeyId = ch.id
+                } else if (ch != null) {
+                    val active = server ?: throw IllegalStateException("未连接 Tvheadend 服务器")
+                    stream = active.stream(ch)
+                    streamKeyId = ch.id
+                } else {
+                    return@execute
+                }
                 uiHandler.post {
                     if (gen != playbackRequest || !resumed) return@post
-                    activeChannelId = ch.id
-                    playStream(stream, ch.id)
+                    activeChannelId = streamKeyId
+                    playStream(stream, streamKeyId)
                 }
             } catch (e: Exception) {
                 uiHandler.post {
                     if (gen == playbackRequest && resumed) {
-                        uiState = uiState.copy(statusMessage = e.message ?: "获取直播流失败", statusRetry = true)
+                        uiState = uiState.copy(statusMessage = e.message ?: "获取播放流失败", statusRetry = true)
                     }
                 }
             }
@@ -1066,33 +1357,58 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     private fun loadGuide() {
-        val source = server ?: return
+        val source = server
+        val xmltvUrl = uiState.savedXmltvUrl
         val stations = uiState.channels
+        if (stations.isEmpty() || (source == null && xmltvUrl.isEmpty())) return
         val offset = uiState.guideOffset
         val req = ++guideRequest
         val start = midnightSec(offset)
         val end = midnightSec(offset + 1)
         val nowStart = midnightSec(0)
         val nowEnd = midnightSec(2)
+        val fetchStart = minOf(start, nowStart)
+        val fetchEnd = maxOf(end, nowEnd)
 
         uiState = uiState.copy(loadingGuide = true, guideError = null)
         worker.execute {
             try {
-                val basePrograms = source.guide(stations, nowStart, nowEnd)
-                val allPrograms = if (start < nowStart || end > nowEnd) {
-                    val combined = ArrayList(basePrograms)
-                    for (p in source.guide(stations, start, end)) {
-                        if (p.end <= nowStart || p.start >= nowEnd) combined.add(p)
+                val indexed = LinkedHashMap<String, MutableList<Tvheadend.Program>>()
+                var nativeErr: Exception? = null
+                if (source != null) {
+                    try {
+                        val nativeStations = stations.filterNot { it.isExternal() }
+                        val basePrograms = source.guide(nativeStations, nowStart, nowEnd)
+                        val allPrograms = if (start < nowStart || end > nowEnd) {
+                            val combined = ArrayList(basePrograms)
+                            for (p in source.guide(nativeStations, start, end)) {
+                                if (p.end <= nowStart || p.start >= nowEnd) combined.add(p)
+                            }
+                            combined
+                        } else {
+                            basePrograms
+                        }
+                        for (p in allPrograms) {
+                            indexed.getOrPut(p.channelId) { ArrayList() }.add(p)
+                        }
+                    } catch (e: Exception) {
+                        nativeErr = e
                     }
-                    combined
-                } else {
-                    basePrograms
                 }
 
-                val indexed = LinkedHashMap<String, MutableList<Tvheadend.Program>>()
-                for (p in allPrograms) {
-                    indexed.getOrPut(p.channelId) { ArrayList() }.add(p)
+                // Supplement missing channels/days with external XMLTV (.xml / .xml.gz)
+                if (xmltvUrl.isNotEmpty()) {
+                    val xmlPrograms = ExternalSources.fetchXmltvGuide(xmltvUrl, stations, fetchStart, fetchEnd)
+                    val nativeCovered = indexed.keys.toSet()
+                    for (p in xmlPrograms) {
+                        if (p.channelId !in nativeCovered) {
+                            indexed.getOrPut(p.channelId) { ArrayList() }.add(p)
+                        }
+                    }
+                } else if (nativeErr != null) {
+                    throw nativeErr
                 }
+
                 for (list in indexed.values) {
                     list.sortBy { it.start }
                 }
@@ -1117,11 +1433,15 @@ class MainActivity : ComponentActivity(), TvActions {
         }
     }
 
-    private fun channelPrefKey(channelId: String, address: String = config?.address ?: uiState.savedAddress): String =
-        "$address|$channelId"
+    private fun channelPrefKey(
+        channelId: String,
+        address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl },
+    ): String = "$address|$channelId"
 
-    private fun loadChannelRatio(channelId: String, address: String = config?.address ?: uiState.savedAddress): Int =
-        prefs.getInt("ch_ratio_${channelPrefKey(channelId, address)}", 0).coerceIn(0, RESIZE_MODES.lastIndex)
+    private fun loadChannelRatio(
+        channelId: String,
+        address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl },
+    ): Int = prefs.getInt("ch_ratio_${channelPrefKey(channelId, address)}", 0).coerceIn(0, RESIZE_MODES.lastIndex)
 
     private fun isAudioFallbackError(error: PlaybackException): Boolean = when (error.errorCode) {
         PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
@@ -1143,7 +1463,7 @@ class MainActivity : ComponentActivity(), TvActions {
             ?: return false
 
         showNotice("$reason，已切换至 ${fallback.label}")
-        if (resumed && server != null && uiState.tuned != null) {
+        if (resumed && uiState.connected && (uiState.tuned != null || uiState.playingRecording != null)) {
             startStream()
         }
         return true
@@ -1267,14 +1587,24 @@ class MainActivity : ComponentActivity(), TvActions {
             st.osd == OsdMode.EPG && st.epgDetail != null -> showEpgDetail(null)
             st.osd == OsdMode.CONNECT -> cancelConnection()
             st.osd != OsdMode.NONE -> setOsd(OsdMode.NONE)
+            st.playingRecording != null -> stopRecordingPlayback()
             st.programAlert != null -> {
                 uiHandler.removeCallbacks(hideProgramAlertTask)
                 uiState = st.copy(programAlert = null)
             }
             else -> {
                 val now = System.currentTimeMillis()
-                if (now - lastBackMs < EXIT_CONFIRM_MS) finish()
-                else {
+                if (now - lastBackMs < EXIT_CONFIRM_MS) {
+                    finish()
+                    return
+                }
+                val prev = previousChannel
+                if (st.backRecallEnabled && prev != null && prev.id != st.tuned?.id) {
+                    lastBackMs = now
+                    tuneInternal(prev, showInfobar = false)
+                    val label = if (prev.number.isNotEmpty()) "${prev.number} ${prev.name}" else prev.name
+                    showBadge("已切回 $label · 再按返回退出", EXIT_CONFIRM_MS)
+                } else {
                     lastBackMs = now
                     showNotice("再按一次返回退出")
                 }
@@ -1353,11 +1683,59 @@ class MainActivity : ComponentActivity(), TvActions {
             return true
         }
 
-        // Direct D-pad behavior when watching live TV (NONE or INFOBAR)
+        // Direct D-pad behavior when watching live TV or DVR playback (NONE or INFOBAR)
         if (uiState.osd == OsdMode.NONE || uiState.osd == OsdMode.INFOBAR) {
+            // Global OK/Enter quick-jump during 15s reminder popup
+            val alert = uiState.programAlert
+            if (uiState.osd == OsdMode.NONE
+                && alert != null
+                && alert.isReminder
+                && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER)
+            ) {
+                val target = uiState.channels.firstOrNull { it.id == alert.channelId }
+                uiHandler.removeCallbacks(hideProgramAlertTask)
+                uiState = uiState.copy(programAlert = null)
+                if (target != null) tune(target)
+                return true
+            }
+
+            // DVR recording playback transport controls (seek ±15s, pause/resume)
+            if (uiState.playingRecording != null) {
+                val exo = player
+                when (code) {
+                    KeyEvent.KEYCODE_DPAD_CENTER,
+                    KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (exo != null) {
+                            exo.playWhenReady = !exo.playWhenReady
+                            showNotice(if (exo.playWhenReady) "继续播放录像" else "录像已暂停")
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        if (exo != null) {
+                            val target = (exo.currentPosition - 15_000L).coerceAtLeast(0L)
+                            exo.seekTo(target)
+                            showNotice("快退 15 秒 · ${formatMediaPos(target)} / ${formatMediaPos(exo.duration)}")
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (exo != null) {
+                            val dur = exo.duration.coerceAtLeast(0L)
+                            val target = if (dur > 0L) (exo.currentPosition + 15_000L).coerceAtMost(dur) else exo.currentPosition + 15_000L
+                            exo.seekTo(target)
+                            showNotice("快进 15 秒 · ${formatMediaPos(target)} / ${formatMediaPos(dur)}")
+                        }
+                        return true
+                    }
+                }
+            }
+
             when (code) {
                 KeyEvent.KEYCODE_DPAD_CENTER,
-                KeyEvent.KEYCODE_ENTER -> {
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                     if (uiState.statusRetry && !uiState.statusMessage.isNullOrEmpty()) startStream()
                     else setOsd(OsdMode.CHANNELS)
                     return true
@@ -1382,6 +1760,16 @@ class MainActivity : ComponentActivity(), TvActions {
             }
         }
         return false
+    }
+
+    private fun formatMediaPos(ms: Long): String {
+        if (ms <= 0L) return "00:00"
+        val totalSec = ms / 1000L
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        else String.format(Locale.US, "%02d:%02d", m, s)
     }
 
     private fun stepChannel(direction: Int) {
@@ -1432,7 +1820,7 @@ class MainActivity : ComponentActivity(), TvActions {
         )
         private const val INFOBAR_TIMEOUT_MS = 5500L
         private const val PROGRAM_ALERT_TIMEOUT_MS = 8500L
-        private const val REMINDER_ALERT_TIMEOUT_MS = 10500L
+        private const val REMINDER_ALERT_TIMEOUT_MS = 15_000L
         private const val DIGIT_COMMIT_MS = 900L
         private const val EXIT_CONFIRM_MS = 2000L
         private const val BUFFERING_WATCHDOG_MS = 7000L
