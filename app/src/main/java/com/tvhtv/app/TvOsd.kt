@@ -2,6 +2,7 @@ package com.tvhtv.app
 
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -36,6 +37,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,6 +58,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -258,20 +261,45 @@ fun TvOsdOverlay(
             StreamLoadingOverlay(label = if (canShowSpinner) loadingLabel else lastLoadingLabel)
         }
 
-        // Single clean top-right slot: Program-change EPG card, Update toast, or status/badge pill (never overlaps!)
-        val showProgramAlert = state.programAlert != null
+        // Single clean top-right slot: Background update download, Program EPG card, Update toast, or notice pill (never overlaps!)
+        val showDownloadCard = state.downloadingUpdate
+            && state.availableUpdate != null
+            && state.osd != OsdMode.UPDATE
+            && state.osd != OsdMode.CONNECT
+        val showProgramAlert = !showDownloadCard
+            && state.programAlert != null
             && state.osd == OsdMode.NONE
             && state.badgeText.isNullOrEmpty()
         var lastProgramAlert by remember { mutableStateOf<ProgramAlert?>(null) }
         if (state.programAlert != null) lastProgramAlert = state.programAlert
 
-        val showUpdateCard = !showProgramAlert
+        val showUpdateCard = !showDownloadCard
+            && !showProgramAlert
             && state.showUpdateToast
             && state.availableUpdate != null
             && state.osd == OsdMode.NONE
             && state.badgeText.isNullOrEmpty()
         var lastUpdateRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
         if (state.availableUpdate != null) lastUpdateRelease = state.availableUpdate
+
+        val downloadCardAlignment = if (state.osd == OsdMode.MENU) Alignment.TopCenter else Alignment.TopEnd
+        AnimatedVisibility(
+            visible = showDownloadCard,
+            enter = BadgeEnter,
+            exit = BadgeExit,
+            modifier = Modifier
+                .align(downloadCardAlignment)
+                .padding(top = 18.dp, end = if (state.osd == OsdMode.MENU) 0.dp else 22.dp),
+        ) {
+            (state.availableUpdate ?: lastUpdateRelease)?.let { rel ->
+                UpdateDownloadCard(
+                    tag = rel.tag,
+                    progress = state.updateProgress,
+                    statusText = state.updateStatusText,
+                    onClick = actions::openUpdateDialog,
+                )
+            }
+        }
 
         AnimatedVisibility(
             visible = showProgramAlert,
@@ -302,6 +330,7 @@ fun TvOsdOverlay(
         }
 
         val topRightText = when {
+            showDownloadCard -> null
             !state.badgeText.isNullOrEmpty() -> state.badgeText
             !showProgramAlert
                 && !showUpdateCard
@@ -2216,6 +2245,7 @@ private fun RightMenuOsd(
                 onClick = actions::resyncServer,
             )
             val updateValue = when {
+                state.downloadingUpdate -> if (state.updateProgress >= 0) "下载中 ${state.updateProgress}%" else "下载中…"
                 state.checkingUpdate -> "检查中…"
                 state.availableUpdate != null -> "有新版本 ${state.availableUpdate.tag}"
                 state.updateAutoCheckDisabled -> "已关闭"
@@ -2225,7 +2255,7 @@ private fun RightMenuOsd(
                 icon = "update",
                 label = "检查更新",
                 value = updateValue,
-                valueColor = if (state.availableUpdate != null) TvColors.Accent else TvColors.TextMuted,
+                valueColor = if (state.downloadingUpdate || state.availableUpdate != null) TvColors.Accent else TvColors.TextMuted,
                 onClick = { actions.checkForUpdate(manual = true) },
             )
             MenuRow(
@@ -2291,6 +2321,89 @@ private fun UpdateAlertCard(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
+    }
+}
+
+@Composable
+private fun UpdateDownloadCard(
+    tag: String,
+    progress: Int,
+    statusText: String,
+    onClick: () -> Unit,
+) {
+    val animatedProgress by animateFloatAsState(
+        targetValue = (progress.coerceIn(0, 100) / 100f),
+        animationSpec = tween(180),
+        label = "updateTopProgress",
+    )
+    Column(
+        modifier = Modifier
+            .widthIn(min = 250.dp, max = 310.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .pointerInput(onClick) { detectTapGestures { onClick() } }
+            .padding(horizontal = 15.dp, vertical = 11.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            TvGlyph("update", TvColors.Accent, Modifier.size(13.dp))
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = "正在下载 $tag",
+                color = TvColors.Text,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (progress >= 0) "$progress%" else "连接中…",
+                color = TvColors.Accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.height(7.dp))
+        if (progress < 0) {
+            LinearProgressIndicator(
+                color = TvColors.Accent,
+                trackColor = TvColors.Track,
+                strokeCap = StrokeCap.Round,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(TvShapes.Compact),
+            )
+        } else {
+            LinearProgressIndicator(
+                progress = { animatedProgress },
+                color = TvColors.Accent,
+                trackColor = TvColors.Track,
+                strokeCap = StrokeCap.Round,
+                gapSize = 0.dp,
+                drawStopIndicator = {},
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(TvShapes.Compact),
+            )
+        }
+        if (statusText.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = statusText,
+                color = TvColors.TextSub,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -2366,37 +2479,63 @@ private fun UpdateDialogOsd(
         )
 
         if (state.downloadingUpdate) {
-            Spacer(Modifier.height(10.dp))
+            val animatedProgress by animateFloatAsState(
+                targetValue = (state.updateProgress.coerceIn(0, 100) / 100f),
+                animationSpec = tween(180),
+                label = "updateDialogProgress",
+            )
+            Spacer(Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "正在下载更新…",
-                    color = TvColors.Accent,
-                    fontSize = 11.5.sp,
+                    text = state.updateStatusText.ifEmpty { "正在准备下载…" },
+                    color = TvColors.TextSub,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                Spacer(Modifier.width(10.dp))
                 Text(
-                    text = "${state.updateProgress}%",
-                    color = TvColors.Text,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
+                    text = if (state.updateProgress >= 0) "${state.updateProgress}%" else "连接中…",
+                    color = TvColors.Accent,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
                 )
             }
-            Spacer(Modifier.height(5.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(3.dp)
-                    .clip(TvShapes.Track)
-                    .background(TvColors.Track),
-            ) {
-                Box(
+            Spacer(Modifier.height(8.dp))
+            if (state.updateProgress < 0) {
+                LinearProgressIndicator(
+                    color = TvColors.Accent,
+                    trackColor = TvColors.Track,
+                    strokeCap = StrokeCap.Round,
                     modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth((state.updateProgress / 100f).coerceIn(0.02f, 1f))
-                        .clip(TvShapes.Track)
-                        .background(TvColors.Accent),
+                        .fillMaxWidth()
+                        .height(7.dp)
+                        .clip(TvShapes.Compact),
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { animatedProgress },
+                    color = TvColors.Accent,
+                    trackColor = TvColors.Track,
+                    strokeCap = StrokeCap.Round,
+                    gapSize = 0.dp,
+                    drawStopIndicator = {},
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(7.dp)
+                        .clip(TvShapes.Compact),
                 )
             }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "按返回可切至后台下载，右上角将持续显示进度，完成后自动拉起安装",
+                color = TvColors.TextMuted,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         } else if (!state.updateError.isNullOrEmpty()) {
             Spacer(Modifier.height(8.dp))
             Text(
@@ -2414,27 +2553,36 @@ private fun UpdateDialogOsd(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            CompactPill(
-                text = if (state.downloadingUpdate) "下载中…" else "更新",
-                focusRequester = updateReq,
-                primary = true,
-                onClick = actions::startUpdateDownload,
-            )
-            CompactPill(
-                text = "忽略",
-                focusRequester = ignoreReq,
-                onClick = actions::ignoreUpdateOnce,
-            )
-            CompactPill(
-                text = "本次版本不更新",
-                focusRequester = skipReq,
-                onClick = actions::skipUpdateVersion,
-            )
-            CompactPill(
-                text = "永久不更新",
-                focusRequester = disableReq,
-                onClick = actions::disableUpdateForever,
-            )
+            if (state.downloadingUpdate) {
+                CompactPill(
+                    text = "后台下载",
+                    focusRequester = updateReq,
+                    primary = true,
+                    onClick = { actions.setOsd(OsdMode.NONE) },
+                )
+            } else {
+                CompactPill(
+                    text = "更新",
+                    focusRequester = updateReq,
+                    primary = true,
+                    onClick = actions::startUpdateDownload,
+                )
+                CompactPill(
+                    text = "忽略",
+                    focusRequester = ignoreReq,
+                    onClick = actions::ignoreUpdateOnce,
+                )
+                CompactPill(
+                    text = "本次版本不更新",
+                    focusRequester = skipReq,
+                    onClick = actions::skipUpdateVersion,
+                )
+                CompactPill(
+                    text = "永久不更新",
+                    focusRequester = disableReq,
+                    onClick = actions::disableUpdateForever,
+                )
+            }
         }
     }
 }

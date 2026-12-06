@@ -942,7 +942,7 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun checkForUpdate(manual: Boolean) {
-        if (manual && uiState.availableUpdate != null) {
+        if (manual && (uiState.downloadingUpdate || uiState.availableUpdate != null)) {
             openUpdateDialog()
             return
         }
@@ -1013,30 +1013,41 @@ class MainActivity : ComponentActivity(), TvActions {
         }
         uiState = uiState.copy(
             downloadingUpdate = true,
-            updateProgress = 0,
+            updateProgress = -1,
+            updateStatusText = "正在连接加速节点…",
             updateError = null,
             updateAutoCheckDisabled = false,
         )
         worker.execute {
             try {
-                val apkFile = AppUpdater.downloadApk(this, release.apkUrl) { pct ->
+                val apkFile = AppUpdater.downloadApk(this, release) { prog ->
                     uiHandler.post {
                         if (!isDestroyed && uiState.downloadingUpdate) {
-                            uiState = uiState.copy(updateProgress = pct)
+                            uiState = uiState.copy(
+                                updateProgress = prog.percent,
+                                updateStatusText = prog.statusText,
+                            )
                         }
                     }
                 }
                 uiHandler.post {
                     if (isDestroyed) return@post
-                    uiState = uiState.copy(downloadingUpdate = false, updateProgress = 100)
+                    uiState = uiState.copy(
+                        downloadingUpdate = false,
+                        updateProgress = 100,
+                        updateStatusText = "",
+                    )
                     pendingUpdateApk = apkFile
                     val started = runCatching { AppUpdater.installApk(this, apkFile) }.getOrElse { ex ->
-                        uiState = uiState.copy(updateError = ex.message ?: "拉起系统安装器失败")
+                        uiState = uiState.copy(
+                            osd = OsdMode.UPDATE,
+                            updateError = ex.message ?: "拉起系统安装器失败",
+                        )
                         return@post
                     }
                     if (started) {
                         pendingUpdateApk = null
-                        setOsd(OsdMode.NONE)
+                        if (uiState.osd == OsdMode.UPDATE) setOsd(OsdMode.NONE)
                     } else {
                         showNotice("请在系统设置中允许 TvH-TV 安装应用，返回后自动安装")
                     }
@@ -1044,10 +1055,18 @@ class MainActivity : ComponentActivity(), TvActions {
             } catch (e: Exception) {
                 uiHandler.post {
                     if (!isDestroyed) {
+                        val errMsg = e.message ?: "下载安装包失败，请检查网络连接"
                         uiState = uiState.copy(
                             downloadingUpdate = false,
-                            updateError = e.message ?: "下载安装包失败，请检查网络连接",
+                            updateProgress = -1,
+                            updateStatusText = "",
+                            updateError = errMsg,
                         )
+                        if (uiState.osd == OsdMode.NONE || uiState.osd == OsdMode.INFOBAR) {
+                            setOsd(OsdMode.UPDATE)
+                        } else if (uiState.osd != OsdMode.UPDATE) {
+                            showNotice("更新下载失败：$errMsg")
+                        }
                     }
                 }
             }

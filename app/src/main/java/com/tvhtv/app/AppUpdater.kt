@@ -29,14 +29,33 @@ data class ReleaseInfo(
     val htmlUrl: String,
 )
 
+data class DownloadProgress(
+    val percent: Int, // -1 = connecting / indeterminate, 0..100 = determinate
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val sourceLabel: String,
+    val statusText: String,
+)
+
 /**
- * Lightweight GitHub Releases OTA checker and APK downloader/installer (zero extra dependencies).
+ * Lightweight GitHub Releases OTA checker and multi-mirror APK downloader/installer (zero extra dependencies).
  */
 object AppUpdater {
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/hiper25/TvH-TV/releases/latest"
-    private const val CONNECT_TIMEOUT_MS = 8_000
-    private const val READ_TIMEOUT_MS = 12_000
-    private const val DOWNLOAD_READ_TIMEOUT_MS = 25_000
+    private val RELEASE_API_URLS = listOf(
+        LATEST_RELEASE_API,
+        "https://gh-proxy.com/$LATEST_RELEASE_API",
+    )
+    private val DOWNLOAD_MIRRORS = listOf(
+        "加速节点 1" to "https://ghfast.top/",
+        "加速节点 2" to "https://gh-proxy.com/",
+        "加速节点 3" to "https://hk.gh-proxy.com/",
+        "GitHub 直连" to "",
+    )
+    private const val CONNECT_TIMEOUT_MS = 6_000
+    private const val READ_TIMEOUT_MS = 10_000
+    private const val DOWNLOAD_READ_TIMEOUT_MS = 15_000
+    private const val MIN_VALID_APK_BYTES = 512L * 1024L
     private const val MAX_REDIRECTS = 5
 
     fun currentVersionName(context: Context): String = runCatching {
@@ -44,12 +63,31 @@ object AppUpdater {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty().ifBlank { "1.0.0" }
     }.getOrDefault("1.0.0")
 
+    fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0 MB"
+        val mb = bytes.toDouble() / (1024.0 * 1024.0)
+        return String.format(Locale.US, "%.1f MB", mb)
+    }
+
     /**
      * Checks GitHub Releases for a newer version than [currentVersion].
+     * Automatically falls back to a China-accessible proxy if direct api.github.com fails.
      * Returns null when already up to date or when no release has been published yet (HTTP 404).
      */
     fun checkLatest(currentVersion: String): ReleaseInfo? {
-        val conn = openHttp(LATEST_RELEASE_API, accept = "application/vnd.github+json", readTimeoutMs = READ_TIMEOUT_MS)
+        var lastError: Exception? = null
+        for (endpoint in RELEASE_API_URLS) {
+            try {
+                return checkLatestFromEndpoint(endpoint, currentVersion)
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IOException("检查更新失败")
+    }
+
+    private fun checkLatestFromEndpoint(endpoint: String, currentVersion: String): ReleaseInfo? {
+        val conn = openHttp(endpoint, accept = "application/vnd.github+json", readTimeoutMs = READ_TIMEOUT_MS)
         try {
             val status = conn.responseCode
             if (status == 404) return null
@@ -108,10 +146,14 @@ object AppUpdater {
         }
     }
 
+    /**
+     * Downloads the release APK with automatic fallback across China-friendly GitHub mirrors and direct GitHub.
+     * Verifies ZIP/APK magic header and expected file size before accepting any mirror download.
+     */
     fun downloadApk(
         context: Context,
-        url: String,
-        onProgress: (percent: Int) -> Unit,
+        release: ReleaseInfo,
+        onProgress: (DownloadProgress) -> Unit,
     ): File {
         val baseDir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             context.cacheDir
@@ -121,42 +163,132 @@ object AppUpdater {
         val dir = File(baseDir, "updates").apply { mkdirs() }
         val partFile = File(dir, "TvH-TV-update.apk.part")
         val targetFile = File(dir, "TvH-TV-update.apk")
-        if (partFile.exists()) partFile.delete()
         if (targetFile.exists()) targetFile.delete()
 
+        var lastError: Exception? = null
+        for ((label, prefix) in DOWNLOAD_MIRRORS) {
+            val candidateUrl = if (prefix.isEmpty()) release.apkUrl else "$prefix${release.apkUrl}"
+            if (partFile.exists()) partFile.delete()
+            onProgress(
+                DownloadProgress(
+                    percent = -1,
+                    downloadedBytes = 0L,
+                    totalBytes = release.apkSizeBytes,
+                    sourceLabel = label,
+                    statusText = "正在连接$label…",
+                ),
+            )
+            try {
+                downloadFromSingleSource(
+                    url = candidateUrl,
+                    sourceLabel = label,
+                    expectedSizeBytes = release.apkSizeBytes,
+                    partFile = partFile,
+                    onProgress = onProgress,
+                )
+                if (!partFile.renameTo(targetFile)) {
+                    throw IOException("保存安装包失败")
+                }
+                val finalSize = targetFile.length()
+                onProgress(
+                    DownloadProgress(
+                        percent = 100,
+                        downloadedBytes = finalSize,
+                        totalBytes = finalSize,
+                        sourceLabel = label,
+                        statusText = "下载完成，正在拉起安装…",
+                    ),
+                )
+                return targetFile
+            } catch (e: Exception) {
+                lastError = e
+                if (partFile.exists()) partFile.delete()
+            }
+        }
+        throw IOException(lastError?.message ?: "所有下载节点均连接失败，请检查网络后重试")
+    }
+
+    private fun downloadFromSingleSource(
+        url: String,
+        sourceLabel: String,
+        expectedSizeBytes: Long,
+        partFile: File,
+        onProgress: (DownloadProgress) -> Unit,
+    ) {
         val conn = openHttp(url, accept = "application/octet-stream", readTimeoutMs = DOWNLOAD_READ_TIMEOUT_MS)
         try {
             val status = conn.responseCode
             if (status !in 200..299) {
-                throw IOException("下载安装包失败（HTTP $status）")
+                throw IOException("$sourceLabel 返回异常（HTTP $status）")
             }
-            val total = conn.getHeaderField("Content-Length")?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-            BufferedInputStream(conn.inputStream, 16 * 1024).use { input ->
+            val headerTotal = conn.getHeaderField("Content-Length")?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            val total = if (headerTotal > 0L) headerTotal else expectedSizeBytes.coerceAtLeast(0L)
+
+            BufferedInputStream(conn.inputStream, 32 * 1024).use { input ->
                 FileOutputStream(partFile).use { output ->
-                    val buf = ByteArray(16 * 1024)
+                    val buf = ByteArray(32 * 1024)
                     var downloaded = 0L
+                    var headerChecked = false
+                    var lastReportMs = 0L
                     var lastPct = -1
+                    val headerBytes = ByteArray(4)
+                    var headerCollected = 0
+
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
+                        if (!headerChecked) {
+                            val need = minOf(4 - headerCollected, n)
+                            System.arraycopy(buf, 0, headerBytes, headerCollected, need)
+                            headerCollected += need
+                            if (headerCollected == 4) {
+                                headerChecked = true
+                                // APK is a ZIP archive starting with PK\x03\x04
+                                val isZip = headerBytes[0] == 0x50.toByte()
+                                    && headerBytes[1] == 0x4B.toByte()
+                                    && headerBytes[2] == 0x03.toByte()
+                                    && headerBytes[3] == 0x04.toByte()
+                                if (!isZip) {
+                                    throw IOException("$sourceLabel 返回内容非有效安装包")
+                                }
+                            }
+                        }
                         output.write(buf, 0, n)
                         downloaded += n
-                        if (total > 0L) {
-                            val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                onProgress(pct)
+                        val now = System.currentTimeMillis()
+                        val pct = if (total > 0L) {
+                            ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                        } else {
+                            -1
+                        }
+                        if (pct != lastPct || now - lastReportMs >= 280L) {
+                            lastPct = pct
+                            lastReportMs = now
+                            val sizeDesc = if (total > 0L) {
+                                "${formatBytes(downloaded)} / ${formatBytes(total)}"
+                            } else {
+                                formatBytes(downloaded)
                             }
+                            onProgress(
+                                DownloadProgress(
+                                    percent = pct,
+                                    downloadedBytes = downloaded,
+                                    totalBytes = total,
+                                    sourceLabel = sourceLabel,
+                                    statusText = "$sourceLabel · $sizeDesc",
+                                ),
+                            )
                         }
                     }
                     output.flush()
+                    if (!headerChecked || downloaded < MIN_VALID_APK_BYTES) {
+                        throw IOException("$sourceLabel 下载不完整")
+                    }
+                    if (expectedSizeBytes > 0L && downloaded != expectedSizeBytes) {
+                        throw IOException("$sourceLabel 文件大小校验不一致")
+                    }
                 }
             }
-            if (!partFile.renameTo(targetFile)) {
-                throw IOException("保存安装包失败")
-            }
-            onProgress(100)
-            return targetFile
         } finally {
             conn.disconnect()
         }
