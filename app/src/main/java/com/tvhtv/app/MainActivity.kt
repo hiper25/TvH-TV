@@ -1,0 +1,1499 @@
+package com.tvhtv.app
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.SharedPreferences
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
+import java.util.Calendar
+import java.util.Locale
+import java.util.concurrent.Executors
+
+@UnstableApi
+class MainActivity : ComponentActivity(), TvActions {
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newFixedThreadPool(3)
+
+    private lateinit var prefs: SharedPreferences
+    private var displayHdrCaps = BroadcastVideo.DisplayHdrCaps()
+    private var hasHardwareTvDeinterlacer: Boolean = false
+    private var subtitlesEnabled: Boolean = true
+    private val interlacedChannelKeys = HashSet<String>()
+    private val failedAudioSigs = HashSet<String>()
+    private var activeDeinterlaceEffect: Boolean = false
+    private var deinterlaceFailed: Boolean = false
+    private var activeVideoDecoderName: String? = null
+    private var activeAudioDecoderName: String? = null
+    private var activeChannelId: String? = null
+    private var streamStartMs: Long = 0L
+    private var loggedCuesForStream: Boolean = false
+    private var lastObservedChannelId: String? = null
+    private var lastObservedProgramKey: String? = null
+    private var playerView: PlayerView? = null
+    private var subtitleOverlay: SubtitleView? = null
+    private var lastRawCues: List<Cue> = emptyList()
+    private var player: ExoPlayer? = null
+    private var playerVersion by mutableIntStateOf(0)
+
+    private var config: Tvheadend.Config? = null
+    private var server: Tvheadend? = null
+    private var guideUntilSec: Long = 0L
+    private var digits: String = ""
+    private var lastBackMs: Long = 0L
+    private var connectionRequest: Int = 0
+    private var playbackRequest: Int = 0
+    private var guideRequest: Int = 0
+    private var resumed: Boolean = false
+
+    private var uiState by mutableStateOf(TvUiState())
+
+    private val hideInfobarTask = Runnable {
+        if (uiState.osd == OsdMode.INFOBAR) setOsd(OsdMode.NONE)
+    }
+    private val commitDigitsTask = Runnable { commitDigits() }
+    private val hideBadgeTask = Runnable {
+        uiState = uiState.copy(badgeText = null)
+    }
+    private val hideProgramAlertTask = Runnable {
+        if (uiState.programAlert != null) {
+            uiState = uiState.copy(programAlert = null)
+        }
+    }
+    private val bufferingWatchdogTask = Runnable {
+        handleBufferingStall()
+    }
+    private val tickerTask = object : Runnable {
+        override fun run() {
+            val now = epochSec()
+            val st = uiState
+            var nextState = st
+            // Avoid recomposing Compose OSD unless a time-bearing OSD (Infobar/EPG) needs a 30s tick
+            val needsClockTick = st.osd == OsdMode.INFOBAR || st.osd == OsdMode.EPG
+            if (needsClockTick && now / 30L != st.clockEpochSec / 30L) {
+                nextState = nextState.copy(clockEpochSec = now)
+            }
+            val tuned = st.tuned
+            // Check any user-reserved EPG program reminders across all channels
+            if (st.reminders.isNotEmpty() && st.guide.isNotEmpty()) {
+                var firedKey: String? = null
+                var firedAlert: ProgramAlert? = null
+                outer@ for (ch in st.channels) {
+                    val progs = st.guide[ch.id] ?: continue
+                    for (p in progs) {
+                        val key = st.reminderKey(p)
+                        if (key in st.reminders && p.start <= now && now < p.start + 120L) {
+                            firedKey = key
+                            firedAlert = ProgramAlert(
+                                channelName = ch.name,
+                                channelNumber = ch.number,
+                                current = p,
+                                next = st.nextProgram(ch.id, now),
+                                isReminder = true,
+                            )
+                            break@outer
+                        }
+                    }
+                }
+                if (firedKey != null && firedAlert != null) {
+                    val remaining = st.reminders - firedKey
+                    prefs.edit().putStringSet("reminders", remaining).apply()
+                    nextState = nextState.copy(
+                        clockEpochSec = now,
+                        reminders = remaining,
+                        programAlert = firedAlert,
+                    )
+                    uiHandler.removeCallbacks(hideProgramAlertTask)
+                    uiHandler.postDelayed(hideProgramAlertTask, REMINDER_ALERT_TIMEOUT_MS)
+                }
+            }
+            if (tuned != null && nextState.programAlert?.isReminder != true) {
+                val curProg = st.currentProgram(tuned.id, now)
+                val curKey = curProg?.let { "${tuned.id}|${it.id}|${it.start}" }
+                if (lastObservedChannelId != tuned.id) {
+                    lastObservedChannelId = tuned.id
+                    lastObservedProgramKey = curKey
+                } else if (curKey != null && curKey != lastObservedProgramKey) {
+                    val hadPrevious = lastObservedProgramKey != null
+                    lastObservedProgramKey = curKey
+                    if (hadPrevious && st.osd == OsdMode.NONE) {
+                        val nextProg = st.nextProgram(tuned.id, now)
+                        nextState = nextState.copy(
+                            clockEpochSec = now,
+                            programAlert = ProgramAlert(
+                                channelName = tuned.name,
+                                channelNumber = tuned.number,
+                                current = curProg,
+                                next = nextProg,
+                            ),
+                        )
+                        uiHandler.removeCallbacks(hideProgramAlertTask)
+                        uiHandler.postDelayed(hideProgramAlertTask, PROGRAM_ALERT_TIMEOUT_MS)
+                    }
+                }
+            }
+            if (nextState !== st) {
+                uiState = nextState
+            }
+            if (server != null && guideUntilSec > 0L && now >= guideUntilSec && !uiState.loadingGuide) {
+                loadGuide()
+            }
+            uiHandler.postDelayed(this, 10_000L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = handleBack()
+        })
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        runCatching { WindowCompat.setDecorFitsSystemWindows(window, false) }
+
+        displayHdrCaps = BroadcastVideo.probeDisplayHdrCaps(this)
+        hasHardwareTvDeinterlacer = BroadcastVideo.hasHardwareTvDeinterlacer(this)
+        prefs = getSharedPreferences("tvh", MODE_PRIVATE)
+        val savedAddress = prefs.getString("address", "").orEmpty()
+        val savedUser = prefs.getString("user", "").orEmpty()
+        val savedPassword = prefs.getString("password", "").orEmpty()
+        val savedProfile = prefs.getString("profile", "pass").orEmpty().ifBlank { "pass" }
+        val savedDeinterlace = prefs.getInt("deinterlace", BroadcastVideo.DEINTERLACE_AUTO)
+            .coerceIn(0, TvUiState.DEINTERLACE_LABELS.lastIndex)
+        val savedHdrMode = prefs.getInt("hdr_mode", BroadcastVideo.HDR_AUTO)
+            .coerceIn(0, TvUiState.HDR_LABELS.lastIndex)
+        val savedVideoDecoderMode = prefs.getInt("video_decoder_mode", BroadcastVideo.VIDEO_DECODER_HARDWARE)
+            .coerceIn(0, TvUiState.VIDEO_DECODER_LABELS.lastIndex)
+        val savedAudioDecoderMode = prefs.getInt("audio_decoder_mode", BroadcastVideo.AUDIO_DECODER_SOFTWARE)
+            .coerceIn(0, TvUiState.AUDIO_DECODER_LABELS.lastIndex)
+        val savedZapDirection = prefs.getInt("zap_direction", TvUiState.ZAP_DOWN_NEXT)
+            .coerceIn(0, TvUiState.ZAP_DIRECTION_LABELS.lastIndex)
+        subtitlesEnabled = prefs.getBoolean("subtitles_enabled", true)
+        interlacedChannelKeys.clear()
+        interlacedChannelKeys.addAll(prefs.getStringSet("interlaced_channels", emptySet()).orEmpty())
+        val savedFavs = prefs.getStringSet("favorites", emptySet()).orEmpty().toSet()
+        val nowSec = epochSec()
+        val savedReminders = prefs.getStringSet("reminders", emptySet()).orEmpty()
+            .filter { key ->
+                val startPart = key.split('|').getOrNull(1)?.toLongOrNull() ?: 0L
+                startPart > nowSec - 600L
+            }
+            .toSet()
+
+        uiState = TvUiState(
+            osd = if (savedAddress.isEmpty()) OsdMode.CONNECT else OsdMode.NONE,
+            savedAddress = savedAddress,
+            savedUser = savedUser,
+            savedPassword = savedPassword,
+            savedProfile = savedProfile,
+            ratioIndex = 0,
+            deinterlaceMode = savedDeinterlace,
+            hdrMode = savedHdrMode,
+            videoDecoderMode = savedVideoDecoderMode,
+            audioDecoderMode = savedAudioDecoderMode,
+            zapDirection = savedZapDirection,
+            favorites = savedFavs,
+            reminders = savedReminders,
+            clockEpochSec = nowSec,
+        )
+
+        setContent {
+            val tvDensity = rememberTvDensity()
+            CompositionLocalProvider(LocalDensity provides tvDensity) {
+                TvHTheme {
+                    val state = uiState
+                    val pVer = playerVersion
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(TvColors.WindowBg),
+                    ) {
+                        VideoSurface(
+                            ratioIndex = state.ratioIndex,
+                            playerVersion = pVer,
+                            playerProvider = ::currentPlayer,
+                            onBindView = ::bindPlayerView,
+                            onTapZone = ::handleVideoTap,
+                        )
+
+                        TvOsdOverlay(state = state, actions = this@MainActivity)
+                    }
+                }
+            }
+        }
+
+        window.decorView.post { hideSystemBars() }
+
+        if (savedAddress.isNotEmpty()) {
+            try {
+                connect(Tvheadend.Config(savedAddress, savedUser, savedPassword, savedProfile))
+            } catch (_: IllegalArgumentException) {
+                setOsd(OsdMode.CONNECT)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        window.decorView.post { hideSystemBars() }
+        if (server != null && uiState.tuned != null && player == null) startStream()
+        uiHandler.removeCallbacks(tickerTask)
+        uiHandler.post(tickerTask)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        resumed = false
+        uiHandler.removeCallbacks(tickerTask)
+        releasePlayer()
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
+        worker.shutdownNow()
+        super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hideSystemBars() {
+        runCatching {
+            val decor = window.decorView
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                WindowCompat.getInsetsController(window, decor).apply {
+                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(WindowInsetsCompat.Type.systemBars())
+                }
+            } else {
+                decor.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                )
+            }
+        }
+    }
+
+    private fun currentPlayer(): ExoPlayer? = player
+
+    private fun bindPlayerView(pv: PlayerView) {
+        playerView = pv
+        if (subtitleOverlay == null || subtitleOverlay?.parent == null) {
+            pv.subtitleView?.visibility = View.GONE
+            val frame = pv.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_content_frame)
+            if (frame != null) {
+                val existing = frame.findViewWithTag<SubtitleView>("tvhtv_subtitles")
+                val sv = existing ?: SubtitleView(pv.context).apply {
+                    tag = "tvhtv_subtitles"
+                    BroadcastVideo.styleSubtitleView(this)
+                    frame.addView(
+                        this,
+                        ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        ),
+                    )
+                }
+                subtitleOverlay = sv
+            }
+        }
+        if (pv.player !== player) pv.player = player
+    }
+
+    private fun currentVideoAspect(exo: ExoPlayer?): Float {
+        val vs = exo?.videoSize ?: return 0f
+        if (vs.width <= 0 || vs.height <= 0) return 0f
+        val par = if (vs.pixelWidthHeightRatio > 0f) vs.pixelWidthHeightRatio else 1f
+        var aspect = (vs.width.toFloat() * par) / vs.height.toFloat()
+        // Guard against half-height interlaced field reporting (e.g. 1920x540 -> 3.55)
+        if (aspect > 2.5f) aspect /= 2f
+        return aspect.coerceIn(1.0f, 2.4f)
+    }
+
+    private fun renderCues(exo: ExoPlayer?, rawCues: List<Cue>) {
+        lastRawCues = rawCues
+        val aspect = currentVideoAspect(exo)
+        if (rawCues.isNotEmpty() && !loggedCuesForStream) {
+            loggedCuesForStream = true
+            val first = rawCues.first()
+            val bmp = first.bitmap
+            Log.i(
+                "TvH-Diag",
+                "cues=${rawCues.size} aspect=$aspect bmp=${bmp?.width}x${bmp?.height} size=${first.size} bmpH=${first.bitmapHeight} pos=${first.position} line=${first.line} text=${first.text?.take(24)}",
+            )
+        }
+        val normalized = BroadcastVideo.normalizeCuesForAspect(rawCues, aspect)
+        subtitleOverlay?.setCues(normalized)
+    }
+
+    private fun handleVideoTap(xFraction: Float) {
+        val st = uiState
+        when {
+            st.osd == OsdMode.CONNECT -> Unit
+            st.osd != OsdMode.NONE -> setOsd(OsdMode.NONE)
+            st.statusRetry && !st.statusMessage.isNullOrEmpty() -> startStream()
+            !st.connected -> setOsd(OsdMode.CONNECT)
+            xFraction < 0.28f -> setOsd(OsdMode.CHANNELS)
+            xFraction > 0.72f -> setOsd(OsdMode.MENU)
+            else -> setOsd(OsdMode.INFOBAR)
+        }
+    }
+
+    // =========================================================================
+    // TvActions Implementation
+    // =========================================================================
+
+    override fun setOsd(mode: OsdMode) {
+        uiHandler.removeCallbacks(hideInfobarTask)
+        if (mode != OsdMode.NONE) {
+            uiHandler.removeCallbacks(hideProgramAlertTask)
+        }
+        if (uiState.osd == OsdMode.CONNECT && mode != OsdMode.CONNECT) hideKeyboard()
+        uiState = uiState.copy(
+            osd = mode,
+            epgDetail = if (mode != OsdMode.EPG) null else uiState.epgDetail,
+            connectError = if (mode == OsdMode.CONNECT) uiState.connectError else null,
+            programAlert = if (mode != OsdMode.NONE) null else uiState.programAlert,
+            clockEpochSec = epochSec(),
+        )
+        if (mode == OsdMode.INFOBAR) {
+            uiHandler.postDelayed(hideInfobarTask, INFOBAR_TIMEOUT_MS)
+        }
+    }
+
+    override fun selectFilter(filter: String) {
+        uiState = uiState.copy(filter = filter)
+    }
+
+    override fun tune(channel: Tvheadend.Channel) {
+        val changed = uiState.tuned?.id != channel.id
+        if (changed) {
+            failedAudioSigs.clear()
+            lastObservedChannelId = channel.id
+            val curProg = uiState.currentProgram(channel.id, epochSec())
+            lastObservedProgramKey = curProg?.let { "${channel.id}|${it.id}|${it.start}" }
+        }
+        uiHandler.removeCallbacks(hideProgramAlertTask)
+        val targetRatio = loadChannelRatio(channel.id)
+        playerView?.resizeMode = RESIZE_MODES[targetRatio]
+        uiState = uiState.copy(
+            tuned = channel,
+            ratioIndex = targetRatio,
+            programAlert = null,
+            streamMeta = if (changed) "" else uiState.streamMeta,
+            audioOptions = if (changed) emptyList() else uiState.audioOptions,
+            subtitleOptions = if (changed) emptyList() else uiState.subtitleOptions,
+        )
+        if (server != null) {
+            prefs.edit().putString("channel", channel.id).apply()
+            if (changed || player == null || player?.playerError != null) startStream()
+        }
+        setOsd(OsdMode.INFOBAR)
+    }
+
+    override fun toggleFavorite(channel: Tvheadend.Channel) {
+        if (!uiState.connected) return
+        val key = uiState.favoriteKey(channel)
+        val next = uiState.favorites.toMutableSet()
+        val added = next.add(key)
+        if (!added) next.remove(key)
+        prefs.edit().putStringSet("favorites", next.toSet()).apply()
+        uiState = uiState.copy(favorites = next.toSet())
+        showNotice(if (added) "已收藏 ${channel.name}" else "已取消收藏 ${channel.name}")
+    }
+
+    override fun toggleReminder(channel: Tvheadend.Channel, program: Tvheadend.Program) {
+        val key = uiState.reminderKey(program)
+        val next = uiState.reminders.toMutableSet()
+        val added = next.add(key)
+        if (!added) next.remove(key)
+        prefs.edit().putStringSet("reminders", next.toSet()).apply()
+        uiState = uiState.copy(reminders = next.toSet())
+        val cal = Calendar.getInstance().apply { timeInMillis = program.start * 1000L }
+        val hhmm = String.format(Locale.CHINA, "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
+        showNotice(if (added) "已预约 $hhmm ${program.title}" else "已取消预约 ${program.title}")
+    }
+
+    override fun openEpg(channelId: String?) {
+        val target = channelId ?: uiState.tuned?.id ?: uiState.channels.firstOrNull()?.id
+        uiState = uiState.copy(
+            guideOffset = 0,
+            epgChannelId = target,
+            epgDetail = null,
+        )
+        setOsd(OsdMode.EPG)
+        if (server != null && (uiState.guide.isEmpty() || guideUntilSec == 0L)) {
+            loadGuide()
+        }
+    }
+
+    override fun selectEpgChannel(channelId: String) {
+        uiState = uiState.copy(epgChannelId = channelId, epgDetail = null)
+    }
+
+    override fun shiftGuideDay(delta: Int) {
+        val nextOffset = uiState.guideOffset + delta
+        if (nextOffset < -1 || nextOffset > 6) {
+            showNotice("已到节目单范围边界")
+            return
+        }
+        uiState = uiState.copy(guideOffset = nextOffset, epgDetail = null)
+        loadGuide()
+    }
+
+    override fun refreshGuide() {
+        loadGuide()
+    }
+
+    override fun showEpgDetail(program: Tvheadend.Program?) {
+        uiState = uiState.copy(epgDetail = program)
+    }
+
+    override fun cycleRatio(delta: Int) {
+        val next = (uiState.ratioIndex + delta + RESIZE_MODES.size) % RESIZE_MODES.size
+        uiState.tuned?.let { ch ->
+            prefs.edit().putInt("ch_ratio_${channelPrefKey(ch.id)}", next).apply()
+        }
+        playerView?.resizeMode = RESIZE_MODES[next]
+        uiState = uiState.copy(ratioIndex = next)
+    }
+
+    override fun cycleAudio(delta: Int) {
+        val p = player ?: return
+        val options = collectAudioOptions(p)
+        if (options.size <= 1) return
+        val cur = options.indexOfFirst { it.selected }.let { if (it >= 0) it else 0 }
+        val next = options[(cur + delta + options.size) % options.size]
+        failedAudioSigs.remove(next.signature)
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .addOverride(TrackSelectionOverride(next.group, next.index))
+            .build()
+        uiState.tuned?.let { ch ->
+            prefs.edit().putString("ch_audio_${channelPrefKey(ch.id)}", next.signature).apply()
+        }
+        uiState = uiState.copy(
+            audioOptions = options.map { it.copy(selected = it.group == next.group && it.index == next.index) },
+        )
+    }
+
+    override fun cycleSubtitle(delta: Int) {
+        val p = player ?: return
+        val options = collectSubtitleOptions(p)
+        if (options.size <= 1) {
+            showNotice("当前频道无可用字幕")
+            return
+        }
+        val cur = options.indexOfFirst { it.selected }.let { if (it >= 0) it else 0 }
+        val next = options[(cur + delta + options.size) % options.size]
+        val builder = p.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (next.group == null) {
+            subtitlesEnabled = false
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else {
+            subtitlesEnabled = true
+            builder
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .addOverride(TrackSelectionOverride(next.group, next.index))
+        }
+        prefs.edit().apply {
+            putBoolean("subtitles_enabled", subtitlesEnabled)
+            uiState.tuned?.let { ch ->
+                putString("ch_sub_${channelPrefKey(ch.id)}", next.signature)
+            }
+            apply()
+        }
+        p.trackSelectionParameters = builder.build()
+        uiState = uiState.copy(
+            subtitleOptions = options.map { it.copy(selected = it.group == next.group && it.index == next.index) },
+        )
+        if (uiState.osd != OsdMode.MENU) {
+            showNotice("字幕：${next.label}")
+        }
+    }
+
+    override fun cycleDeinterlace(delta: Int) {
+        val size = TvUiState.DEINTERLACE_LABELS.size
+        val next = (uiState.deinterlaceMode + delta + size) % size
+        prefs.edit().putInt("deinterlace", next).apply()
+        uiState = uiState.copy(deinterlaceMode = next)
+        if (server != null && uiState.tuned != null && resumed) {
+            startStream()
+        }
+        showNotice("反交错：${TvUiState.DEINTERLACE_LABELS[next]}")
+    }
+
+    override fun cycleHdrMode(delta: Int) {
+        val size = TvUiState.HDR_LABELS.size
+        val next = (uiState.hdrMode + delta + size) % size
+        prefs.edit().putInt("hdr_mode", next).apply()
+        uiState = uiState.copy(hdrMode = next)
+        if (server != null && uiState.tuned != null && resumed) {
+            startStream()
+        }
+        showNotice("HDR 输出：${TvUiState.HDR_LABELS[next]}")
+    }
+
+    override fun cycleVideoDecoderMode(delta: Int) {
+        val size = TvUiState.VIDEO_DECODER_LABELS.size
+        val next = (uiState.videoDecoderMode + delta + size) % size
+        prefs.edit().putInt("video_decoder_mode", next).apply()
+        uiState = uiState.copy(videoDecoderMode = next, streamMeta = "")
+        if (server != null && uiState.tuned != null && resumed) {
+            startStream()
+        }
+        showNotice("视频解码：${TvUiState.VIDEO_DECODER_LABELS[next]}")
+    }
+
+    override fun cycleAudioDecoderMode(delta: Int) {
+        val size = TvUiState.AUDIO_DECODER_LABELS.size
+        val next = (uiState.audioDecoderMode + delta + size) % size
+        prefs.edit().putInt("audio_decoder_mode", next).apply()
+        failedAudioSigs.clear()
+        uiState = uiState.copy(audioDecoderMode = next)
+        if (server != null && uiState.tuned != null && resumed) {
+            startStream()
+        }
+        showNotice("音频解码：${TvUiState.AUDIO_DECODER_LABELS[next]}")
+    }
+
+    override fun cycleZapDirection(delta: Int) {
+        val size = TvUiState.ZAP_DIRECTION_LABELS.size
+        val next = (uiState.zapDirection + delta + size) % size
+        prefs.edit().putInt("zap_direction", next).apply()
+        uiState = uiState.copy(zapDirection = next)
+        showNotice("上下键换台：${TvUiState.ZAP_DIRECTION_LABELS[next]}")
+    }
+
+    override fun resyncServer() {
+        val cfg = config
+        if (cfg != null) {
+            setOsd(OsdMode.NONE)
+            connect(cfg)
+        } else {
+            setOsd(OsdMode.CONNECT)
+        }
+    }
+
+    override fun retryPlayback() {
+        startStream()
+    }
+
+    override fun submitConnection(address: String, user: String, password: String, profile: String) {
+        try {
+            val candidate = Tvheadend.Config(address, user, password, profile)
+            connect(candidate)
+        } catch (ex: IllegalArgumentException) {
+            uiState = uiState.copy(connectError = ex.message)
+        }
+    }
+
+    override fun cancelConnection() {
+        if (server != null) setOsd(OsdMode.NONE)
+        else finish()
+    }
+
+    override fun showNotice(message: String) {
+        showBadge(message, 1800L)
+    }
+
+    // =========================================================================
+    // Tvheadend Connection, Streaming & EPG
+    // =========================================================================
+
+    private fun connect(candidate: Tvheadend.Config) {
+        hideKeyboard()
+        val req = ++connectionRequest
+        uiState = uiState.copy(
+            connecting = true,
+            connectError = null,
+            statusMessage = if (uiState.osd != OsdMode.CONNECT) "正在连接 Tvheadend…" else uiState.statusMessage,
+            statusRetry = false,
+        )
+
+        val source = Tvheadend(candidate)
+        worker.execute {
+            try {
+                val available = source.channels()
+                uiHandler.post {
+                    if (req != connectionRequest || isDestroyed) return@post
+                    val sameServer = config != null && config?.address == candidate.address
+                    val currentTuned = uiState.tuned
+                    val preferredId = if (sameServer && currentTuned != null) {
+                        currentTuned.id
+                    } else {
+                        prefs.getString("channel", "").orEmpty()
+                    }
+
+                    releasePlayer()
+                    config = candidate
+                    server = source
+                    val selected = available.firstOrNull { it.id == preferredId } ?: available.firstOrNull()
+
+                    prefs.edit()
+                        .putString("address", candidate.address)
+                        .putString("user", candidate.user)
+                        .putString("password", candidate.password)
+                        .putString("profile", candidate.profile)
+                        .apply()
+
+                    guideUntilSec = 0L
+                    failedAudioSigs.clear()
+                    val selectedRatio = selected?.let { loadChannelRatio(it.id, candidate.address) } ?: 0
+                    playerView?.resizeMode = RESIZE_MODES[selectedRatio]
+                    val host = Uri.parse(candidate.address).host.orEmpty()
+                    uiState = uiState.copy(
+                        connected = true,
+                        connecting = false,
+                        connectError = null,
+                        serverHost = host,
+                        savedAddress = candidate.address,
+                        savedUser = candidate.user,
+                        savedPassword = candidate.password,
+                        savedProfile = candidate.profile,
+                        channels = available,
+                        tuned = selected,
+                        ratioIndex = selectedRatio,
+                        filter = TvUiState.FILTER_ALL,
+                        guide = emptyMap(),
+                        guideOffset = 0,
+                        epgChannelId = selected?.id,
+                        epgDetail = null,
+                        streamMeta = "",
+                        audioOptions = emptyList(),
+                        subtitleOptions = emptyList(),
+                        statusMessage = if (selected == null) "服务器没有可用频道" else null,
+                        statusRetry = false,
+                    )
+
+                    loadGuide()
+                    if (selected != null) {
+                        setOsd(OsdMode.INFOBAR)
+                        startStream()
+                    } else {
+                        setOsd(OsdMode.NONE)
+                    }
+                    showNotice("已加载 ${available.size} 个频道")
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    if (req != connectionRequest || isDestroyed) return@post
+                    val msg = e.message ?: "连接失败"
+                    if (uiState.osd == OsdMode.CONNECT || server == null) {
+                        uiState = uiState.copy(
+                            osd = OsdMode.CONNECT,
+                            connecting = false,
+                            connectError = msg,
+                            statusMessage = null,
+                            statusRetry = false,
+                        )
+                    } else {
+                        uiState = uiState.copy(connecting = false, statusMessage = null, statusRetry = false)
+                        showNotice(msg)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startStream() {
+        releasePlayer()
+        val active = server ?: return
+        val ch = uiState.tuned ?: return
+        if (!resumed) return
+
+        val gen = playbackRequest
+        uiState = uiState.copy(statusMessage = "正在缓冲…", statusRetry = false)
+        worker.execute {
+            try {
+                val stream = active.stream(ch)
+                uiHandler.post {
+                    if (gen != playbackRequest || !resumed) return@post
+                    activeChannelId = ch.id
+                    playStream(stream, ch.id)
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    if (gen == playbackRequest && resumed) {
+                        uiState = uiState.copy(statusMessage = e.message ?: "获取直播流失败", statusRetry = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun playStream(stream: Tvheadend.Stream, channelId: String) {
+        displayHdrCaps = BroadcastVideo.probeDisplayHdrCaps(this)
+        streamStartMs = System.currentTimeMillis()
+        loggedCuesForStream = false
+        val chKey = channelPrefKey(channelId)
+        val activeHdrMode = uiState.hdrMode
+        val activeDeinterlace = uiState.deinterlaceMode
+        val activeVideoDecoder = uiState.videoDecoderMode
+        val activeAudioDecoder = uiState.audioDecoderMode
+        activeVideoDecoderName = null
+        activeAudioDecoderName = null
+        val useHwTvDeint = hasHardwareTvDeinterlacer && activeVideoDecoder != BroadcastVideo.VIDEO_DECODER_SOFTWARE
+        val allowAutoGpuDeint = !useHwTvDeint && !BroadcastVideo.isLowRamDevice(this)
+        val shouldDeinterlaceNow = !deinterlaceFailed && (
+            activeDeinterlace == BroadcastVideo.DEINTERLACE_GPU
+                || (activeDeinterlace == BroadcastVideo.DEINTERLACE_AUTO
+                    && allowAutoGpuDeint
+                    && interlacedChannelKeys.contains(chKey))
+            )
+        activeDeinterlaceEffect = false
+
+        val savedAudioPref = prefs.getString("ch_audio_$chKey", null)
+        val savedSubPref = prefs.getString("ch_sub_$chKey", null)
+        val initialSubEnabled = when (savedSubPref) {
+            "OFF" -> false
+            null -> subtitlesEnabled
+            else -> true
+        }
+
+        val http = DefaultHttpDataSource.Factory()
+            .setUserAgent("TvH-TV/1.0")
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(12_000)
+            .setDefaultRequestProperties(stream.headers)
+        val mediaSourceFactory = DefaultMediaSourceFactory(http, BroadcastVideo.createExtractorsFactory())
+        val renderersFactory = BroadcastRenderersFactory(
+            context = this,
+            displayCaps = displayHdrCaps,
+            hdrMode = activeHdrMode,
+            videoDecoderMode = activeVideoDecoder,
+            audioDecoderMode = activeAudioDecoder,
+        )
+
+        val trackSelector = BroadcastTrackSelector(
+            context = this,
+            savedAudioSig = savedAudioPref,
+            savedSubSig = savedSubPref,
+            failedAudioSigs = failedAudioSigs.toSet(),
+        ).apply {
+            parameters = buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !initialSubEnabled)
+                .setPreferredTextLanguages("zh", "zho", "chi", "cmn", Locale.getDefault().language)
+                .setSelectUndeterminedTextLanguage(initialSubEnabled)
+                .build()
+        }
+
+        val exo = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setTrackSelector(trackSelector)
+            .setLoadControl(BroadcastVideo.createLiveLoadControl(this))
+            .setAudioAttributes(BroadcastVideo.createAudioAttributes(), /* handleAudioFocus= */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+            .build()
+
+        if (shouldDeinterlaceNow) {
+            activeDeinterlaceEffect = runCatching {
+                exo.setVideoEffects(listOf(DeinterlaceGlEffect()))
+                true
+            }.getOrElse {
+                deinterlaceFailed = true
+                false
+            }
+        }
+
+        player = exo
+        playerView?.let { pv ->
+            bindPlayerView(pv)
+            pv.player = exo
+        }
+        renderCues(exo, emptyList())
+        playerVersion++
+
+        exo.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                activeVideoDecoderName = decoderName
+                Log.i("TvH-Diag", "videoDecoder=$decoderName pref=${TvUiState.VIDEO_DECODER_LABELS[activeVideoDecoder]}")
+                updateVideoFormatState(exo, channelId, exo.videoSize.height, activeHdrMode)
+            }
+
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                activeAudioDecoderName = decoderName
+                Log.i("TvH-Diag", "audioDecoder=$decoderName pref=${TvUiState.AUDIO_DECODER_LABELS[activeAudioDecoder]}")
+            }
+        })
+
+        exo.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_READY -> {
+                        uiHandler.removeCallbacks(bufferingWatchdogTask)
+                        val elapsed = System.currentTimeMillis() - streamStartMs
+                        Log.i(
+                            "TvH-Diag",
+                            "STATE_READY in ${elapsed}ms video=${exo.videoFormat?.sampleMimeType} ${exo.videoSize.width}x${exo.videoSize.height} audio=${exo.audioFormat?.sampleMimeType} ch=${exo.audioFormat?.channelCount} gpuDeint=$activeDeinterlaceEffect hwTvDeint=$hasHardwareTvDeinterlacer",
+                        )
+                        uiState = uiState.copy(statusMessage = null, statusRetry = false)
+                        updateVideoFormatState(exo, channelId, exo.videoSize.height, activeHdrMode)
+                    }
+                    Player.STATE_BUFFERING -> {
+                        uiState = uiState.copy(statusMessage = "正在缓冲…", statusRetry = false)
+                        armBufferingWatchdog()
+                    }
+                    Player.STATE_ENDED -> {
+                        uiHandler.removeCallbacks(bufferingWatchdogTask)
+                        uiState = uiState.copy(statusMessage = "直播已中断 · 按确认重试", statusRetry = true)
+                    }
+                    else -> Unit
+                }
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.height > 0) {
+                    Log.i(
+                        "TvH-Diag",
+                        "videoSize=${videoSize.width}x${videoSize.height} par=${videoSize.pixelWidthHeightRatio}",
+                    )
+                    updateVideoFormatState(exo, channelId, videoSize.height, activeHdrMode)
+                    if (lastRawCues.isNotEmpty()) {
+                        renderCues(exo, lastRawCues)
+                    }
+                }
+            }
+
+            override fun onCues(cueGroup: CueGroup) {
+                renderCues(exo, cueGroup.cues)
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val audio = collectAudioOptions(exo)
+                val subs = collectSubtitleOptions(exo)
+                uiState = uiState.copy(
+                    audioOptions = audio,
+                    subtitleOptions = subs,
+                )
+                updateVideoFormatState(exo, channelId, exo.videoSize.height, activeHdrMode)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                uiHandler.removeCallbacks(bufferingWatchdogTask)
+                if (activeDeinterlaceEffect && !deinterlaceFailed && activeChannelId == channelId) {
+                    deinterlaceFailed = true
+                    if (resumed) {
+                        uiHandler.post { if (resumed && activeChannelId == channelId) startStream() }
+                        return
+                    }
+                }
+                if (isAudioFallbackError(error) && tryFallbackAudio(exo, "音轨不兼容")) {
+                    return
+                }
+                val msg = if (
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                    || error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+                ) {
+                    "无法解码当前流 · 请在菜单更换流配置"
+                } else {
+                    "播放失败 · 按确认重试"
+                }
+                uiState = uiState.copy(statusMessage = msg, statusRetry = true)
+            }
+        })
+
+        exo.setMediaItem(MediaItem.fromUri(stream.url))
+        exo.prepare()
+        exo.play()
+        armBufferingWatchdog()
+    }
+
+    private fun armBufferingWatchdog() {
+        uiHandler.removeCallbacks(bufferingWatchdogTask)
+        uiHandler.postDelayed(bufferingWatchdogTask, BUFFERING_WATCHDOG_MS)
+    }
+
+    private fun handleBufferingStall() {
+        val exo = player ?: return
+        if (!resumed || exo.playbackState != Player.STATE_BUFFERING) return
+        if (activeDeinterlaceEffect && !deinterlaceFailed) {
+            deinterlaceFailed = true
+            showNotice("GPU反交错缓冲较慢，已切回硬解")
+            startStream()
+        }
+    }
+
+    private fun findSelectedVideoFormat(exo: ExoPlayer): Format? {
+        for (group in exo.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until group.length) {
+                if (group.isTrackSelected(i)) return group.getTrackFormat(i)
+            }
+            if (group.length > 0) return group.getTrackFormat(0)
+        }
+        return null
+    }
+
+    private fun updateVideoFormatState(
+        exo: ExoPlayer,
+        channelId: String,
+        fallbackHeight: Int,
+        activeHdrMode: Int,
+    ) {
+        val chKey = channelPrefKey(channelId)
+        val vf = exo.videoFormat ?: findSelectedVideoFormat(exo)
+        val detectedInterlaced = BroadcastVideo.isInterlacedFormat(vf)
+        if (detectedInterlaced && interlacedChannelKeys.add(chKey)) {
+            prefs.edit().putStringSet("interlaced_channels", interlacedChannelKeys.toSet()).apply()
+        }
+        val isInterlaced = detectedInterlaced || interlacedChannelKeys.contains(chKey)
+
+        val enableHdrWindow = BroadcastVideo.isHdrFormat(vf)
+            && !BroadcastVideo.shouldToneMapToSdr(vf, displayHdrCaps, activeHdrMode)
+        BroadcastVideo.applyWindowHdrMode(this, enableHdrWindow)
+        val videoSwActive = BroadcastVideo.isSoftwareCodecName(activeVideoDecoderName)
+        val meta = BroadcastVideo.buildVideoMeta(
+            format = vf,
+            fallbackHeight = fallbackHeight,
+            interlaced = isInterlaced,
+            deinterlaceMode = uiState.deinterlaceMode,
+            gpuDeinterlaceActive = activeDeinterlaceEffect,
+            videoSoftwareActive = videoSwActive,
+            caps = displayHdrCaps,
+            hdrMode = activeHdrMode,
+        )
+        if (meta.isNotEmpty() && meta != uiState.streamMeta) {
+            uiState = uiState.copy(streamMeta = meta)
+        }
+
+        // On devices without a dedicated hardware TV deinterlacer (e.g. phones/tablets),
+        // automatically engage GPU decomb when an interlaced ("1080i" / "576i") stream is detected.
+        // Hardware TV SoCs (Amlogic/MTK/Realtek/Hisilicon) deinterlace directly on the VFM plane.
+        val allowAutoGpuDeint = !(hasHardwareTvDeinterlacer && !videoSwActive) && !BroadcastVideo.isLowRamDevice(this)
+        if (
+            isInterlaced
+            && uiState.deinterlaceMode == BroadcastVideo.DEINTERLACE_AUTO
+            && allowAutoGpuDeint
+            && !activeDeinterlaceEffect
+            && !deinterlaceFailed
+            && !BroadcastVideo.isHdrFormat(vf)
+            && resumed
+            && activeChannelId == channelId
+        ) {
+            uiHandler.post {
+                if (resumed && activeChannelId == channelId && !activeDeinterlaceEffect && !deinterlaceFailed) {
+                    startStream()
+                }
+            }
+        }
+    }
+
+    private fun releasePlayer() {
+        playbackRequest++
+        uiHandler.removeCallbacks(bufferingWatchdogTask)
+        BroadcastVideo.applyWindowHdrMode(this, false)
+        lastRawCues = emptyList()
+        subtitleOverlay?.setCues(emptyList())
+        val exo = player ?: return
+        player = null
+        // Release ExoPlayer before clearing PlayerView to avoid Amlogic MediaCodec.setOutputSurface crash
+        exo.release()
+        if (playerView?.player === exo) {
+            playerView?.player = null
+        }
+        playerVersion++
+    }
+
+    private fun loadGuide() {
+        val source = server ?: return
+        val stations = uiState.channels
+        val offset = uiState.guideOffset
+        val req = ++guideRequest
+        val start = midnightSec(offset)
+        val end = midnightSec(offset + 1)
+        val nowStart = midnightSec(0)
+        val nowEnd = midnightSec(2)
+
+        uiState = uiState.copy(loadingGuide = true, guideError = null)
+        worker.execute {
+            try {
+                val basePrograms = source.guide(stations, nowStart, nowEnd)
+                val allPrograms = if (start < nowStart || end > nowEnd) {
+                    val combined = ArrayList(basePrograms)
+                    for (p in source.guide(stations, start, end)) {
+                        if (p.end <= nowStart || p.start >= nowEnd) combined.add(p)
+                    }
+                    combined
+                } else {
+                    basePrograms
+                }
+
+                val indexed = LinkedHashMap<String, MutableList<Tvheadend.Program>>()
+                for (p in allPrograms) {
+                    indexed.getOrPut(p.channelId) { ArrayList() }.add(p)
+                }
+                for (list in indexed.values) {
+                    list.sortBy { it.start }
+                }
+
+                uiHandler.post {
+                    if (req != guideRequest || isDestroyed) return@post
+                    guideUntilSec = epochSec() + 900L
+                    uiState = uiState.copy(
+                        loadingGuide = false,
+                        guideError = null,
+                        guide = indexed,
+                        clockEpochSec = epochSec(),
+                    )
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    if (req != guideRequest || isDestroyed) return@post
+                    guideUntilSec = 0L
+                    uiState = uiState.copy(loadingGuide = false, guideError = e.message ?: "读取节目单失败")
+                }
+            }
+        }
+    }
+
+    private fun channelPrefKey(channelId: String, address: String = config?.address ?: uiState.savedAddress): String =
+        "$address|$channelId"
+
+    private fun loadChannelRatio(channelId: String, address: String = config?.address ?: uiState.savedAddress): Int =
+        prefs.getInt("ch_ratio_${channelPrefKey(channelId, address)}", 0).coerceIn(0, RESIZE_MODES.lastIndex)
+
+    private fun isAudioFallbackError(error: PlaybackException): Boolean = when (error.errorCode) {
+        PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+        PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> true
+        else -> false
+    }
+
+    private fun tryFallbackAudio(exo: ExoPlayer, reason: String): Boolean {
+        val options = collectAudioOptions(exo)
+        if (options.size <= 1) return false
+        val current = options.firstOrNull { it.selected } ?: return false
+        failedAudioSigs.add(current.signature)
+        val fallback = options
+            .filterNot { it.signature in failedAudioSigs }
+            .maxByOrNull { it.qualityScore }
+            ?: return false
+
+        showNotice("$reason，已切换至 ${fallback.label}")
+        if (resumed && server != null && uiState.tuned != null) {
+            startStream()
+        }
+        return true
+    }
+
+    private fun collectAudioOptions(exo: ExoPlayer): List<AudioOption> {
+        val out = ArrayList<AudioOption>()
+        var idx = 1
+        for (group in exo.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_AUDIO) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                val fmt = group.getTrackFormat(i)
+                val lang = fmt.language?.takeIf { it.isNotEmpty() && it != "und" }
+                    ?.uppercase(Locale.ROOT) ?: "音轨 $idx"
+                val codec = shortCodec(fmt.sampleMimeType)
+                val chLabel = if (fmt.channelCount >= 6) "5.1" else ""
+                val label = listOf(lang, codec, chLabel).filter { it.isNotEmpty() }.joinToString(" ")
+                val sig = BroadcastVideo.audioSignature(fmt, idx)
+                out.add(
+                    AudioOption(
+                        group = group.mediaTrackGroup,
+                        index = i,
+                        label = label,
+                        selected = group.isTrackSelected(i),
+                        signature = sig,
+                        qualityScore = BroadcastVideo.audioQualityScore(fmt),
+                    ),
+                )
+                idx++
+            }
+        }
+        return out
+    }
+
+    private fun collectSubtitleOptions(exo: ExoPlayer): List<SubtitleOption> {
+        val tracks = ArrayList<SubtitleOption>()
+        var anySelected = false
+        var idx = 1
+        for (group in exo.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                val fmt = group.getTrackFormat(i)
+                val friendly = BroadcastVideo.friendlyLang(fmt.language)
+                val lang = fmt.label?.takeIf { it.isNotBlank() }
+                    ?: friendly.ifEmpty { "字幕 $idx" }
+                val codec = BroadcastVideo.shortSubtitleCodec(fmt.sampleMimeType, fmt.codecs)
+                val label = if (codec.isEmpty() || lang.contains(codec, ignoreCase = true)) lang else "$codec·$lang"
+                val sel = group.isTrackSelected(i)
+                if (sel) anySelected = true
+                val sig = BroadcastVideo.subtitleSignature(fmt, idx)
+                tracks.add(SubtitleOption(group.mediaTrackGroup, i, label, sel, sig))
+                idx++
+            }
+        }
+        if (tracks.isEmpty()) return emptyList()
+        val off = SubtitleOption(group = null, index = -1, label = "关闭", selected = !anySelected, signature = "OFF")
+        return buildList(tracks.size + 1) {
+            add(off)
+            addAll(tracks)
+        }
+    }
+
+    private fun shortCodec(mime: String?): String = when {
+        mime == null -> ""
+        mime.contains("eac3") || mime.contains("ec-3") -> "EAC3"
+        mime.contains("ac3") -> "AC3"
+        mime.contains("mp4a") || mime.contains("aac") -> "AAC"
+        mime.contains("mpeg") -> "MP2"
+        mime.contains("opus") -> "OPUS"
+        mime.contains("dts") -> "DTS"
+        mime.contains("flac") -> "FLAC"
+        else -> ""
+    }
+
+    // =========================================================================
+    // TV Viewport Density & Remote Control Key Dispatch (Enigma2 / DIYP Harmony)
+    // =========================================================================
+
+    @Composable
+    @Suppress("DEPRECATION")
+    private fun rememberTvDensity(): Density {
+        val config = LocalConfiguration.current
+        return remember(config.screenWidthDp, config.screenHeightDp, config.orientation) {
+            var pxW = 0
+            var pxH = 0
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val b = windowManager.currentWindowMetrics.bounds
+                    pxW = b.width()
+                    pxH = b.height()
+                } else {
+                    val dm = android.util.DisplayMetrics()
+                    windowManager.defaultDisplay.getRealMetrics(dm)
+                    pxW = dm.widthPixels
+                    pxH = dm.heightPixels
+                }
+            }
+            if (pxW <= 0 || pxH <= 0) {
+                val dm = resources.displayMetrics
+                pxW = dm.widthPixels
+                pxH = dm.heightPixels
+            }
+            val w = maxOf(pxW, pxH).toFloat()
+            val h = minOf(pxW, pxH).toFloat()
+            val scale = minOf(w / 960f, h / 540f).coerceAtLeast(0.4f)
+            Density(density = scale, fontScale = 1f)
+        }
+    }
+
+    @SuppressLint("RestrictedApi")
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (handleRemoteKey(event)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun handleBack() {
+        val st = uiState
+        when {
+            st.osd == OsdMode.EPG && st.epgDetail != null -> showEpgDetail(null)
+            st.osd == OsdMode.CONNECT -> cancelConnection()
+            st.osd != OsdMode.NONE -> setOsd(OsdMode.NONE)
+            st.programAlert != null -> {
+                uiHandler.removeCallbacks(hideProgramAlertTask)
+                uiState = st.copy(programAlert = null)
+            }
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackMs < EXIT_CONFIRM_MS) finish()
+                else {
+                    lastBackMs = now
+                    showNotice("再按一次返回退出")
+                }
+            }
+        }
+    }
+
+    private fun handleRemoteKey(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN) return false
+        val code = event.keyCode
+
+        if (code == KeyEvent.KEYCODE_ESCAPE) {
+            if (event.repeatCount == 0) handleBack()
+            return true
+        }
+
+        // Let Compose BasicTextField handle all keys in CONNECT mode
+        if (uiState.osd == OsdMode.CONNECT) return false
+
+        // Global remote hotkeys
+        when (code) {
+            KeyEvent.KEYCODE_MENU,
+            KeyEvent.KEYCODE_SETTINGS,
+            KeyEvent.KEYCODE_PROG_RED,
+            KeyEvent.KEYCODE_PROG_BLUE -> {
+                setOsd(if (uiState.osd == OsdMode.MENU) OsdMode.NONE else OsdMode.MENU)
+                return true
+            }
+            KeyEvent.KEYCODE_GUIDE,
+            KeyEvent.KEYCODE_PROG_GREEN -> {
+                if (uiState.osd == OsdMode.EPG) setOsd(OsdMode.NONE)
+                else openEpg(null)
+                return true
+            }
+            KeyEvent.KEYCODE_CAPTIONS -> {
+                cycleSubtitle(1)
+                return true
+            }
+            KeyEvent.KEYCODE_INFO -> {
+                if (uiState.osd == OsdMode.INFOBAR) {
+                    setOsd(OsdMode.NONE)
+                    return true
+                }
+                if (uiState.osd == OsdMode.NONE) {
+                    setOsd(OsdMode.INFOBAR)
+                    return true
+                }
+                return false
+            }
+            KeyEvent.KEYCODE_CHANNEL_UP -> {
+                stepChannel(1)
+                return true
+            }
+            KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                stepChannel(-1)
+                return true
+            }
+            KeyEvent.KEYCODE_PROG_YELLOW -> {
+                val tuned = uiState.tuned
+                if (uiState.osd != OsdMode.CHANNELS && tuned != null) {
+                    toggleFavorite(tuned)
+                    return true
+                }
+            }
+        }
+
+        // Numeric channel zapping (0-9)
+        if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+            if (event.repeatCount != 0) return true
+            if (digits.length >= 4) digits = ""
+            digits += ('0' + (code - KeyEvent.KEYCODE_0))
+            uiHandler.removeCallbacks(commitDigitsTask)
+            uiHandler.postDelayed(commitDigitsTask, DIGIT_COMMIT_MS)
+            val match = matchByNumber(digits)
+            showBadge(if (match != null) "$digits  ${match.name}" else "频道 $digits", DIGIT_COMMIT_MS + 400L)
+            return true
+        }
+
+        // Direct D-pad behavior when watching live TV (NONE or INFOBAR)
+        if (uiState.osd == OsdMode.NONE || uiState.osd == OsdMode.INFOBAR) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER -> {
+                    if (uiState.statusRetry && !uiState.statusMessage.isNullOrEmpty()) startStream()
+                    else setOsd(OsdMode.CHANNELS)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (uiState.osd == OsdMode.INFOBAR) setOsd(OsdMode.NONE)
+                    else setOsd(OsdMode.INFOBAR)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    openEpg(null)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    stepChannel(if (uiState.zapDirection == TvUiState.ZAP_DOWN_NEXT) -1 else 1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    stepChannel(if (uiState.zapDirection == TvUiState.ZAP_DOWN_NEXT) 1 else -1)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun stepChannel(direction: Int) {
+        val list = uiState.visibleChannels().ifEmpty { uiState.channels }
+        if (list.isEmpty()) return
+        val cur = list.indexOfFirst { it.id == uiState.tuned?.id }
+        val next = if (cur < 0) {
+            if (direction > 0) 0 else list.lastIndex
+        } else {
+            (cur + direction + list.size) % list.size
+        }
+        tune(list[next])
+    }
+
+    private fun commitDigits() {
+        val input = digits
+        digits = ""
+        val match = matchByNumber(input)
+        if (match != null) tune(match)
+        else showNotice("未找到频道 $input")
+    }
+
+    private fun matchByNumber(num: String): Tvheadend.Channel? {
+        if (num.isEmpty()) return null
+        val stripped = num.replaceFirst(Regex("^0+(?=\\d)"), "")
+        return uiState.channels.firstOrNull { ch ->
+            ch.number == num || ch.number.replaceFirst(Regex("^0+(?=\\d)"), "") == stripped
+        }
+    }
+
+    private fun showBadge(text: String, durationMs: Long) {
+        uiState = uiState.copy(badgeText = text)
+        uiHandler.removeCallbacks(hideBadgeTask)
+        uiHandler.postDelayed(hideBadgeTask, durationMs)
+    }
+
+    private fun hideKeyboard() {
+        val view = currentFocus ?: return
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    companion object {
+        internal val RESIZE_MODES = intArrayOf(
+            AspectRatioFrameLayout.RESIZE_MODE_FIT,
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+            AspectRatioFrameLayout.RESIZE_MODE_FILL,
+        )
+        private const val INFOBAR_TIMEOUT_MS = 5500L
+        private const val PROGRAM_ALERT_TIMEOUT_MS = 8500L
+        private const val REMINDER_ALERT_TIMEOUT_MS = 10500L
+        private const val DIGIT_COMMIT_MS = 900L
+        private const val EXIT_CONFIRM_MS = 2000L
+        private const val BUFFERING_WATCHDOG_MS = 7000L
+
+        private fun epochSec(): Long = System.currentTimeMillis() / 1000L
+
+        private fun midnightSec(offsetDays: Int): Long {
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+                add(Calendar.DAY_OF_MONTH, offsetDays)
+            }
+            return cal.timeInMillis / 1000L
+        }
+    }
+}
+
+@UnstableApi
+@Composable
+private fun VideoSurface(
+    ratioIndex: Int,
+    playerVersion: Int,
+    playerProvider: () -> ExoPlayer?,
+    onBindView: (PlayerView) -> Unit,
+    onTapZone: (Float) -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(onTapZone) {
+                detectTapGestures { offset ->
+                    val frac = if (size.width > 0) offset.x / size.width.toFloat() else 0.5f
+                    onTapZone(frac)
+                }
+            },
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    useController = false
+                    keepScreenOn = true
+                    setShutterBackgroundColor(0xFF090C11.toInt())
+                    resizeMode = MainActivity.RESIZE_MODES[ratioIndex]
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    BroadcastVideo.styleSubtitleView(subtitleView)
+                    player = playerProvider()
+                    onBindView(this)
+                }
+            },
+            update = { pv ->
+                // Read playerVersion so update runs whenever player instance swaps
+                if (playerVersion >= 0) {
+                    val targetResize = MainActivity.RESIZE_MODES[ratioIndex]
+                    if (pv.resizeMode != targetResize) pv.resizeMode = targetResize
+                    onBindView(pv)
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}

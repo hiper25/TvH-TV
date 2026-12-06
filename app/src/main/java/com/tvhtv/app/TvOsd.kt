@@ -1,0 +1,2188 @@
+package com.tvhtv.app
+
+import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+private val fmtTime = SimpleDateFormat("HH:mm", Locale.CHINA)
+private val fmtDateShort = SimpleDateFormat("M月d日 E", Locale.CHINA)
+private val fmtDay = SimpleDateFormat("M月d日", Locale.CHINA)
+
+private fun formatClock(epochSec: Long): String = fmtTime.format(Date(epochSec * 1000L))
+private fun formatRange(p: Tvheadend.Program): String = "${formatClock(p.start)}–${formatClock(p.end)}"
+
+private val InfobarEnter = fadeIn(tween(110))
+private val InfobarExit = fadeOut(tween(120))
+private val ChannelsEnter = fadeIn(tween(90))
+private val ChannelsExit = fadeOut(tween(80))
+private val EpgEnter = fadeIn(tween(100))
+private val EpgExit = fadeOut(tween(80))
+private val MenuEnter = fadeIn(tween(90))
+private val MenuExit = fadeOut(tween(80))
+private val ConnectEnter = fadeIn(tween(150))
+private val ConnectExit = fadeOut(tween(110))
+private val PillEnter = fadeIn(tween(120))
+private val PillExit = fadeOut(tween(120))
+private val BadgeEnter = fadeIn(tween(100))
+private val BadgeExit = fadeOut(tween(140))
+
+private fun dayMidnightSec(offsetDays: Int): Long {
+    val cal = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+        add(Calendar.DAY_OF_MONTH, offsetDays)
+    }
+    return cal.timeInMillis / 1000L
+}
+
+private fun formatGuideDay(offsetDays: Int): String {
+    val label = fmtDay.format(Date(dayMidnightSec(offsetDays) * 1000L))
+    return when (offsetDays) {
+        0 -> "今天 $label"
+        -1 -> "昨天 $label"
+        1 -> "明天 $label"
+        else -> label
+    }
+}
+
+@Composable
+fun TvOsdOverlay(
+    state: TvUiState,
+    actions: TvActions,
+) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        // 1. Enigma2 Bottom Floating Infobar (~14% height, never blocks center video)
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.INFOBAR && state.tuned != null,
+            enter = InfobarEnter,
+            exit = InfobarExit,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 24.dp, vertical = 18.dp),
+        ) {
+            state.tuned?.let { InfobarOsd(state = state, channel = it) }
+        }
+
+        // 2. DIYP-Style Left Floating 2-Column Channel Drawer (~38% width, right 60%+ unobstructed)
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.CHANNELS,
+            enter = ChannelsEnter,
+            exit = ChannelsExit,
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 20.dp, top = 20.dp, bottom = 20.dp),
+        ) {
+            ChannelsDrawerOsd(state = state, actions = actions)
+        }
+
+        // 3. Enigma2 Bottom Semi-Transparent Wide EPG (~40% height, top 60% TV clear)
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.EPG,
+            enter = EpgEnter,
+            exit = EpgExit,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 22.dp, vertical = 18.dp),
+        ) {
+            EnigmaEpgOsd(state = state, actions = actions)
+        }
+
+        // 4. Right Floating Compact Menu (~26% width, left 72%+ TV clear)
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.MENU,
+            enter = MenuEnter,
+            exit = MenuExit,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 20.dp, end = 20.dp, bottom = 20.dp),
+        ) {
+            RightMenuOsd(state = state, actions = actions)
+        }
+
+        // 5. Minimal Server Connection Card (first run or explicit server setup)
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.CONNECT,
+            enter = ConnectEnter,
+            exit = ConnectExit,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .imePadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            ConnectCardOsd(state = state, actions = actions)
+        }
+
+        // Non-intrusive playback error pill (centered ONLY on fatal playback error)
+        val showCenterError = !state.statusMessage.isNullOrEmpty()
+            && state.statusRetry
+            && state.osd != OsdMode.CONNECT
+        AnimatedVisibility(
+            visible = showCenterError,
+            enter = PillEnter,
+            exit = PillExit,
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            StatusPill(
+                text = state.statusMessage.orEmpty(),
+                isError = true,
+                onClick = actions::retryPlayback,
+            )
+        }
+
+        // Single clean top-right slot: Program-change EPG card, or status/badge pill (never overlaps!)
+        val showProgramAlert = state.programAlert != null
+            && state.osd == OsdMode.NONE
+            && state.badgeText.isNullOrEmpty()
+        AnimatedVisibility(
+            visible = showProgramAlert,
+            enter = BadgeEnter,
+            exit = BadgeExit,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 18.dp, end = 22.dp),
+        ) {
+            state.programAlert?.let { ProgramAlertCard(alert = it) }
+        }
+
+        val topRightText = when {
+            !state.badgeText.isNullOrEmpty() -> state.badgeText
+            !showProgramAlert
+                && !state.statusMessage.isNullOrEmpty()
+                && !state.statusRetry
+                && state.osd != OsdMode.CONNECT
+                && state.osd != OsdMode.MENU -> state.statusMessage
+            else -> null
+        }
+        AnimatedVisibility(
+            visible = !topRightText.isNullOrEmpty(),
+            enter = BadgeEnter,
+            exit = BadgeExit,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 18.dp, end = 22.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(TvShapes.Row)
+                    .background(TvColors.Surface)
+                    .border(0.8.dp, TvColors.Edge, TvShapes.Row)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = topRightText.orEmpty(),
+                    color = if (!state.badgeText.isNullOrEmpty()) TvColors.Text else TvColors.TextSub,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 1. Enigma2 Bottom Floating Infobar
+// =============================================================================
+
+@Composable
+private fun InfobarOsd(
+    state: TvUiState,
+    channel: Tvheadend.Channel,
+) {
+    val now = state.clockEpochSec
+    val playing = remember(state.guide, channel.id, now / 30L) { state.currentProgram(channel.id, now) }
+    val upcoming = remember(state.guide, channel.id, now / 30L) { state.nextProgram(channel.id, now) }
+    val progress = if (playing != null && playing.end > playing.start) {
+        ((now - playing.start).toFloat() / (playing.end - playing.start).toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    val hasSubs = state.subtitleOptions.size > 1
+    val selectedSub = state.subtitleOptions.firstOrNull { it.selected && it.group != null }
+    val selectedAudio = state.audioOptions.firstOrNull { it.selected }
+    val audioSpec = remember(selectedAudio?.label) {
+        val raw = selectedAudio?.label.orEmpty()
+        // Extract concise codec + channel spec (e.g. "AC3 5.1", "AAC", "MP2", "EAC3 5.1")
+        val tokens = raw.split(' ').filter { it.isNotBlank() }
+        val codecIdx = tokens.indexOfFirst {
+            it == "AC3" || it == "EAC3" || it == "AAC" || it == "MP2" || it == "DTS" || it == "OPUS" || it == "FLAC"
+        }
+        if (codecIdx >= 0) tokens.drop(codecIdx).joinToString(" ") else ""
+    }
+    val subBadge = remember(hasSubs, selectedSub?.label) {
+        when {
+            selectedSub != null -> selectedSub.label
+            hasSubs -> "字幕关"
+            else -> ""
+        }
+    }
+    val techBadges = remember(state.streamMeta, audioSpec, subBadge, channel.tags, state.savedProfile) {
+        buildList(6) {
+            if (state.streamMeta.isNotEmpty()) {
+                for (part in state.streamMeta.split(" · ")) {
+                    if (part.isNotBlank()) add(part)
+                }
+            }
+            if (audioSpec.isNotEmpty()) {
+                add(audioSpec)
+            }
+            if (subBadge.isNotEmpty()) {
+                add(subBadge)
+            }
+            if (isEmpty()) {
+                if (channel.tags.isNotEmpty()) add(channel.tags[0])
+                else if (state.savedProfile.isNotEmpty()) add(state.savedProfile)
+            }
+        }
+    }
+    val clockText = remember(now / 60L) { formatClock(now) }
+    val dateText = remember(now / 60L) { fmtDateShort.format(Date(now * 1000L)) }
+    val isFav = state.isFavorite(channel)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(86.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+    ) {
+        // Left: Dynamic-width Channel Number + Name + Crisp Enigma2 Tech Badges
+        // Adapts snugly to short names (e.g. 81 翡翠台) and caps cleanly on long names (up to 336dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.widthIn(min = 148.dp, max = 336.dp),
+        ) {
+            if (channel.number.isNotEmpty()) {
+                Text(
+                    text = channel.number,
+                    color = TvColors.Accent,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.width(12.dp))
+            }
+            Column(
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.widthIn(max = 268.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = channel.name,
+                        color = TvColors.Text,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (channel.tags.isNotEmpty() && state.streamMeta.isNotEmpty()) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = channel.tags[0],
+                            color = TvColors.TextMuted,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(5.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    for (idx in techBadges.indices) {
+                        val badge = techBadges[idx]
+                        val isPrimarySpec = idx == 0 && state.streamMeta.isNotEmpty()
+                        val isHdr = badge.contains("HDR") || badge.contains("HLG") || badge.startsWith("DV")
+                        val isSubOn = badge == subBadge && selectedSub != null
+                        val isSoft = badge == "软解"
+                        Box(
+                            modifier = Modifier
+                                .clip(TvShapes.Track)
+                                .background(
+                                    when {
+                                        isPrimarySpec -> TvColors.ActiveBg
+                                        isHdr || isSoft -> Color(0x2AE8BE5A)
+                                        isSubOn -> Color(0x285FA8F5)
+                                        else -> TvColors.PillBg
+                                    },
+                                )
+                                .padding(horizontal = 5.5.dp, vertical = 1.8.dp),
+                        ) {
+                            Text(
+                                text = badge,
+                                color = when {
+                                    isPrimarySpec -> TvColors.Accent
+                                    isHdr || isSoft -> TvColors.Fav
+                                    isSubOn -> TvColors.Text
+                                    else -> TvColors.TextSub
+                                },
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HairlineVertical(height = 46.dp, horizontalPadding = 16.dp)
+
+        // Center: Current program + thin Enigma2 progress bar + Next program
+        Column(
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.weight(1f),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = playing?.title ?: "暂无节目信息",
+                    color = TvColors.Text,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (playing != null) {
+                    val remMin = maxOf(1L, (playing.end - now + 59L) / 60L)
+                    val rangeLabel = remember(playing.start, playing.end) { formatRange(playing) }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "$rangeLabel   +${remMin}分",
+                        color = TvColors.TextSub,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(5.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(TvShapes.Track)
+                    .background(TvColors.Track),
+            ) {
+                if (progress > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(progress)
+                            .clip(TvShapes.Track)
+                            .background(TvColors.Accent),
+                    )
+                }
+            }
+            Spacer(Modifier.height(5.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                if (upcoming != null) {
+                    Text(
+                        text = "随后",
+                        color = TvColors.TextMuted,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = upcoming.title,
+                        color = TvColors.TextSub,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    val nextStart = remember(upcoming.start) { formatClock(upcoming.start) }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = nextStart,
+                        color = TvColors.TextMuted,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                    )
+                } else {
+                    Text(
+                        text = "OK 频道列表   ·   → 电子节目单   ·   ← 隐藏信息",
+                        color = TvColors.TextMuted,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        HairlineVertical(height = 46.dp, horizontalPadding = 16.dp)
+
+        // Right: Centered Clock + Date + Favorite Star
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.widthIn(min = 90.dp),
+        ) {
+            Text(
+                text = clockText,
+                color = TvColors.Text,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = if (isFav) "★ $dateText" else dateText,
+                color = if (isFav) TvColors.Fav else TvColors.TextMuted,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProgramAlertCard(
+    alert: ProgramAlert,
+) {
+    val rangeLabel = remember(alert.current.start, alert.current.end) { formatRange(alert.current) }
+    val nextStart = remember(alert.next?.start) { alert.next?.let { formatClock(it.start) } ?: "" }
+
+    Column(
+        modifier = Modifier
+            .widthIn(min = 280.dp, max = 348.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(TvShapes.Track)
+                    .background(if (alert.isReminder) Color(0x2AE8BE5A) else TvColors.ActiveBg)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = if (alert.isReminder) "预约开播" else "正在播出",
+                    color = if (alert.isReminder) TvColors.Fav else TvColors.Accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (alert.channelNumber.isNotEmpty()) "${alert.channelNumber} ${alert.channelName}" else alert.channelName,
+                color = TvColors.TextSub,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = rangeLabel,
+                color = TvColors.Accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+
+        Spacer(Modifier.height(7.dp))
+        Text(
+            text = alert.current.title,
+            color = TvColors.Text,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        if (alert.current.description.isNotEmpty()) {
+            Spacer(Modifier.height(5.dp))
+            Text(
+                text = alert.current.description,
+                color = TvColors.TextSub,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (alert.next != null) {
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
+            Spacer(Modifier.height(6.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "随后",
+                    color = TvColors.TextMuted,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = alert.next.title,
+                    color = TvColors.TextSub,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = nextStart,
+                    color = TvColors.TextMuted,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 2. DIYP-Style Left Floating 2-Column Channel Drawer
+// =============================================================================
+
+@Composable
+private fun ChannelsDrawerOsd(
+    state: TvUiState,
+    actions: TvActions,
+) {
+    val categories = remember(state.channels) { state.categories() }
+    val activeFilter = if (categories.any { it.first == state.filter }) state.filter else TvUiState.FILTER_ALL
+    val visible = remember(state.channels, state.favorites, activeFilter) { state.visibleChannels(activeFilter) }
+    val nowTitles = remember(state.guide, state.clockEpochSec / 60L) {
+        val now = state.clockEpochSec
+        buildMap(state.guide.size) {
+            for ((chId, list) in state.guide) {
+                val title = list.firstOrNull { it.start <= now && now < it.end }?.title
+                if (title != null) put(chId, title)
+            }
+        }
+    }
+
+    val targetIdx = remember(visible, state.tuned?.id) {
+        visible.indexOfFirst { it.id == state.tuned?.id }.let { if (it >= 0) it else 0 }
+    }
+    val targetChannelId = visible.getOrNull(targetIdx)?.id
+
+    val catListState = rememberLazyListState()
+    // Open directly at the playing channel on frame 0 (zero scroll jump / lag)
+    val chanListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = maxOf(0, targetIdx - 2),
+    )
+
+    val catRequesters = remember(categories) { categories.associate { it.first to FocusRequester() } }
+    val targetChannelRequester = remember { FocusRequester() }
+
+    var focusChannelSignal by remember { mutableIntStateOf(1) }
+    val focusedChannelRef = remember { arrayOfNulls<String>(1) }
+
+    LaunchedEffect(focusChannelSignal) {
+        if (focusChannelSignal <= 0) return@LaunchedEffect
+        if (targetChannelId != null) {
+            val alreadyVisible = chanListState.layoutInfo.visibleItemsInfo.any { it.key == targetChannelId }
+            if (!alreadyVisible) {
+                chanListState.scrollToItem(maxOf(0, targetIdx - 2))
+            }
+            repeat(10) { attempt ->
+                withFrameNanos { }
+                val laidOut = chanListState.layoutInfo.visibleItemsInfo.any { it.key == targetChannelId }
+                if (laidOut) {
+                    val requested = runCatching {
+                        targetChannelRequester.requestFocus()
+                        true
+                    }.getOrDefault(false)
+                    if (requested && focusedChannelRef[0] == targetChannelId) return@LaunchedEffect
+                }
+                delay(if (attempt < 4) 18L else 36L)
+            }
+        } else {
+            repeat(6) {
+                withFrameNanos { }
+                val ok = runCatching {
+                    catRequesters[activeFilter]?.requestFocus()
+                    true
+                }.getOrDefault(false)
+                if (ok) return@LaunchedEffect
+                delay(24L)
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxHeight()
+            .fillMaxWidth(0.37f)
+            .widthIn(min = 316.dp, max = 376.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.SurfaceDark),
+    ) {
+        // Left column: Clean centered category rail (no counts, no borders)
+        LazyColumn(
+            state = catListState,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+            modifier = Modifier
+                .width(98.dp)
+                .fillMaxHeight()
+                .background(TvColors.SurfaceDark),
+        ) {
+            items(categories, key = { it.first }, contentType = { "category" }) { (key, label) ->
+                val requester = catRequesters[key] ?: remember(key) { FocusRequester() }
+                CategoryRow(
+                    label = label,
+                    isActive = key == activeFilter,
+                    hasVisibleChannels = visible.isNotEmpty(),
+                    focusRequester = requester,
+                    onSelect = {
+                        if (key != state.filter) actions.selectFilter(key)
+                    },
+                    onMoveRight = {
+                        if (visible.isNotEmpty()) focusChannelSignal++
+                    },
+                )
+            }
+        }
+
+        Box(Modifier.width(1.dp).fillMaxHeight().background(TvColors.Hairline))
+
+        // Right column: Clean full-height channel list (no redundant header/count box or footer)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .background(TvColors.SurfaceLight),
+        ) {
+            if (visible.isEmpty()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.fillMaxSize().padding(14.dp),
+                ) {
+                    Text(
+                        text = if (state.channels.isEmpty()) "暂无可用频道" else "暂无收藏频道",
+                        color = TvColors.TextMuted,
+                        fontSize = 12.5.sp,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = chanListState,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    items(visible, key = { it.id }, contentType = { "channel" }) { ch ->
+                        val playing = state.tuned?.id == ch.id
+                        val fav = state.isFavorite(ch)
+                        val progTitle = nowTitles[ch.id]
+                        ChannelRow(
+                            number = ch.number,
+                            name = ch.name,
+                            programTitle = progTitle,
+                            isPlaying = playing,
+                            isFavorite = fav,
+                            focusRequester = if (ch.id == targetChannelId) targetChannelRequester else null,
+                            onFocused = { focusedChannelRef[0] = ch.id },
+                            onMoveLeft = {
+                                focusChannelSignal = 0
+                                focusedChannelRef[0] = null
+                                runCatching { catRequesters[activeFilter]?.requestFocus() }
+                            },
+                            onMoveRight = { actions.openEpg(ch.id) },
+                            onToggleFav = { actions.toggleFavorite(ch) },
+                            onClick = {
+                                if (playing) actions.setOsd(OsdMode.NONE)
+                                else actions.tune(ch)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategoryRow(
+    label: String,
+    isActive: Boolean,
+    hasVisibleChannels: Boolean,
+    focusRequester: FocusRequester,
+    onSelect: () -> Unit,
+    onMoveRight: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(38.dp)
+            .clip(TvShapes.Compact)
+            .background(
+                when {
+                    isFocused -> TvColors.FocusBg
+                    isActive -> TvColors.ActiveBg
+                    else -> Color.Transparent
+                },
+            )
+            .focusRequester(focusRequester)
+            .onFocusChanged { fs ->
+                isFocused = fs.isFocused
+                if (fs.isFocused) onSelect()
+            }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.nativeKeyEvent.keyCode) {
+                    AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
+                    AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                    AndroidKeyEvent.KEYCODE_ENTER,
+                    AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        onSelect()
+                        if (hasVisibleChannels) onMoveRight()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .clickable {
+                onSelect()
+                if (hasVisibleChannels) onMoveRight()
+            }
+            .padding(horizontal = 8.dp),
+    ) {
+        Text(
+            text = label,
+            color = when {
+                isFocused -> TvColors.Text
+                isActive -> TvColors.Accent
+                else -> TvColors.TextSub
+            },
+            fontSize = 13.sp,
+            fontWeight = if (isFocused || isActive) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun ChannelRow(
+    number: String,
+    name: String,
+    programTitle: String?,
+    isPlaying: Boolean,
+    isFavorite: Boolean,
+    focusRequester: FocusRequester?,
+    onFocused: () -> Unit,
+    onMoveLeft: () -> Unit,
+    onMoveRight: () -> Unit,
+    onToggleFav: () -> Unit,
+    onClick: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+            .clip(TvShapes.Compact)
+            .background(
+                when {
+                    isFocused -> TvColors.FocusBg
+                    isPlaying -> TvColors.ActiveBg
+                    else -> Color.Transparent
+                },
+            )
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { fs ->
+                isFocused = fs.isFocused
+                if (fs.isFocused) onFocused()
+            }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.nativeKeyEvent.keyCode) {
+                    AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                        onMoveLeft()
+                        true
+                    }
+                    AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        onMoveRight()
+                        true
+                    }
+                    AndroidKeyEvent.KEYCODE_PROG_YELLOW -> {
+                        onToggleFav()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+    ) {
+        if (number.isNotEmpty()) {
+            Text(
+                text = number,
+                color = when {
+                    isFocused -> TvColors.Text
+                    isPlaying -> TvColors.Accent
+                    else -> TvColors.TextSub
+                },
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.width(32.dp),
+            )
+        }
+        Column(
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(
+                text = name,
+                color = if (isFocused || !isPlaying) TvColors.Text else TvColors.Accent,
+                fontSize = 13.5.sp,
+                fontWeight = if (isFocused || isPlaying) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (programTitle != null) {
+                Spacer(Modifier.height(1.dp))
+                Text(
+                    text = programTitle,
+                    color = if (isFocused) TvColors.TextFocusSub else TvColors.TextMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (isPlaying) {
+            Spacer(Modifier.width(6.dp))
+            TvGlyph("live", if (isFocused) TvColors.Text else TvColors.Accent, Modifier.size(14.dp))
+        } else if (isFavorite) {
+            Spacer(Modifier.width(6.dp))
+            TvGlyph("star-filled", if (isFocused) TvColors.Text else TvColors.Fav, Modifier.size(11.dp))
+        }
+    }
+}
+
+// =============================================================================
+// 3. Enigma2 Bottom Semi-Transparent Wide EPG (~40% height, top 60% TV clear)
+// =============================================================================
+
+@Composable
+private fun EnigmaEpgOsd(
+    state: TvUiState,
+    actions: TvActions,
+) {
+    val activeChanId = state.epgChannelId ?: state.tuned?.id ?: state.channels.firstOrNull()?.id
+    val station = remember(state.channels, activeChanId) {
+        state.channels.firstOrNull { it.id == activeChanId }
+    }
+
+    val dayPrograms = remember(state.guide, activeChanId, state.guideOffset) {
+        if (activeChanId == null) emptyList()
+        else {
+            val dayStart = dayMidnightSec(state.guideOffset)
+            val dayEnd = dayMidnightSec(state.guideOffset + 1)
+            state.guide[activeChanId].orEmpty().filter { it.end > dayStart && it.start < dayEnd }
+        }
+    }
+    val dayLabel = remember(state.guideOffset) { formatGuideDay(state.guideOffset) }
+    val clockLabel = remember(state.clockEpochSec / 60L) { formatClock(state.clockEpochSec) }
+
+    val initChanIdx = remember(state.channels) {
+        state.channels.indexOfFirst { it.id == activeChanId }.let { if (it >= 0) it else 0 }
+    }
+    val initProgIdx = remember(dayPrograms) {
+        val now = state.clockEpochSec
+        dayPrograms.indexOfFirst { it.start <= now && it.end > now }.let { if (it >= 0) it else 0 }
+    }
+    val chanListState = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, initChanIdx - 2))
+    val progListState = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, initProgIdx - 1))
+    val activeChanReq = remember { FocusRequester() }
+    val progRequesters = remember(dayPrograms) { dayPrograms.associate { it.id to FocusRequester() } }
+    val prevBtnReq = remember { FocusRequester() }
+    val nextBtnReq = remember { FocusRequester() }
+    val refreshBtnReq = remember { FocusRequester() }
+
+    var pendingChannelPreview by remember { mutableStateOf<String?>(null) }
+    val focusedProgramDescState = remember { mutableStateOf("") }
+    val lastSelectedProgramRef = remember { arrayOfNulls<String>(1) }
+    val wasShowingDetailRef = remember { BooleanArray(1) }
+    var lockLeftRailFocus by remember { mutableStateOf(false) }
+    val suppressPreviewUntilRef = remember { LongArray(1) }
+    var focusProgTrigger by remember { mutableIntStateOf(0) }
+    val initialFocusedRef = remember { BooleanArray(1) }
+
+    // Smooth debounced channel preview when scrolling EPG channel column
+    LaunchedEffect(pendingChannelPreview, state.epgDetail) {
+        if (state.epgDetail != null) return@LaunchedEffect
+        val target = pendingChannelPreview ?: return@LaunchedEffect
+        delay(90)
+        if (System.currentTimeMillis() >= suppressPreviewUntilRef[0] && target != state.epgChannelId) {
+            lastSelectedProgramRef[0] = null
+            actions.selectEpgChannel(target)
+        }
+    }
+
+    // Focus target program cleanly without disturbing scroll position when returning from detail
+    LaunchedEffect(activeChanId, dayPrograms.size, focusProgTrigger, state.epgDetail) {
+        if (state.epgDetail != null) {
+            wasShowingDetailRef[0] = true
+            lockLeftRailFocus = true
+            suppressPreviewUntilRef[0] = System.currentTimeMillis() + 600L
+            return@LaunchedEffect
+        }
+        val returningFromDetail = wasShowingDetailRef[0]
+        if (returningFromDetail) {
+            wasShowingDetailRef[0] = false
+            pendingChannelPreview = null
+            suppressPreviewUntilRef[0] = System.currentTimeMillis() + 600L
+        }
+        val now = state.clockEpochSec
+        val pIdx = lastSelectedProgramRef[0]
+            ?.let { id -> dayPrograms.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+            ?: dayPrograms.indexOfFirst { it.start <= now && it.end > now }.let { if (it >= 0) it else 0 }
+        val targetId = dayPrograms.getOrNull(pIdx)?.id
+        // Never force-scroll when returning from detail if the program row is already visible!
+        if (targetId != null && !returningFromDetail) {
+            val alreadyVisible = progListState.layoutInfo.visibleItemsInfo.any { it.key == targetId }
+            if (!alreadyVisible) {
+                progListState.scrollToItem(maxOf(0, pIdx - 1))
+            }
+        }
+        if (!initialFocusedRef[0] || focusProgTrigger > 0 || returningFromDetail) {
+            initialFocusedRef[0] = true
+            if (targetId != null) {
+                repeat(10) { attempt ->
+                    withFrameNanos { }
+                    val laidOut = progListState.layoutInfo.visibleItemsInfo.any { it.key == targetId }
+                    if (laidOut) {
+                        val ok = runCatching {
+                            progRequesters[targetId]?.requestFocus()
+                            true
+                        }.getOrDefault(false)
+                        if (ok) {
+                            lockLeftRailFocus = false
+                            return@LaunchedEffect
+                        }
+                    }
+                    delay(if (attempt < 4) 18L else 36L)
+                }
+            } else if (activeChanId != null) {
+                lockLeftRailFocus = false
+                withFrameNanos { }
+                runCatching { activeChanReq.requestFocus() }
+            } else {
+                lockLeftRailFocus = false
+                withFrameNanos { }
+                runCatching { refreshBtnReq.requestFocus() }
+            }
+        }
+        lockLeftRailFocus = false
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .fillMaxHeight(0.41f)
+            .heightIn(min = 204.dp, max = 248.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel),
+    ) {
+        // Slim Enigma2 top header
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+                .background(TvColors.SurfaceHeader)
+                .padding(horizontal = 14.dp),
+        ) {
+            Text(
+                text = "EPG",
+                color = TvColors.Accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = station?.let { if (it.number.isEmpty()) it.name else "${it.number}  ${it.name}" }.orEmpty(),
+                color = TvColors.Text,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            CompactPill("‹ 前一天", prevBtnReq) { actions.shiftGuideDay(-1) }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = dayLabel,
+                color = TvColors.Accent,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(8.dp))
+            CompactPill("后一天 ›", nextBtnReq) { actions.shiftGuideDay(1) }
+            Spacer(Modifier.width(6.dp))
+            CompactPill("刷新", refreshBtnReq) { actions.refreshGuide() }
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = clockLabel,
+                color = TvColors.TextSub,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+
+        Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
+
+        // Body: Left mini channel rail | Right translucent schedule list
+        Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            val allowLeftFocus = state.epgDetail == null && !lockLeftRailFocus
+            LazyColumn(
+                state = chanListState,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+                modifier = Modifier
+                    .width(196.dp)
+                    .fillMaxHeight()
+                    .background(TvColors.SurfaceColumn),
+            ) {
+                items(state.channels, key = { it.id }, contentType = { "epg_channel" }) { ch ->
+                    EpgChannelRow(
+                        number = ch.number,
+                        name = ch.name,
+                        isSelected = ch.id == activeChanId,
+                        canFocus = allowLeftFocus,
+                        focusRequester = if (ch.id == activeChanId) activeChanReq else null,
+                        onPreview = {
+                            if (state.epgDetail == null && System.currentTimeMillis() >= suppressPreviewUntilRef[0]) {
+                                pendingChannelPreview = ch.id
+                            }
+                        },
+                        onMoveRight = {
+                            pendingChannelPreview = null
+                            if (ch.id != state.epgChannelId) actions.selectEpgChannel(ch.id)
+                            focusProgTrigger++
+                        },
+                        onClick = { actions.tune(ch) },
+                    )
+                }
+            }
+
+            Box(Modifier.width(1.dp).fillMaxHeight().background(TvColors.Hairline))
+
+            // Right pane: schedule list stays mounted while detail overlays cleanly on top
+            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                val detail = state.epgDetail
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = if (detail == null) 1f else 0f },
+                ) {
+                    if (dayPrograms.isEmpty()) {
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
+                        ) {
+                            val msg = when {
+                                state.loadingGuide -> "正在同步节目单…"
+                                state.guideError != null -> state.guideError
+                                else -> "当天暂无节目数据"
+                            }
+                            Text(
+                                text = msg,
+                                color = if (state.guideError != null) TvColors.Error else TvColors.TextMuted,
+                                fontSize = 12.5.sp,
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = progListState,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp),
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                        ) {
+                            items(dayPrograms, key = { it.id }, contentType = { "epg_program" }) { p ->
+                                val requester = progRequesters[p.id] ?: remember(p.id) { FocusRequester() }
+                                val now = state.clockEpochSec
+                                val airing = p.start <= now && p.end > now
+                                val progress = if (airing) {
+                                    ((now - p.start).toFloat() / maxOf(1L, p.end - p.start).toFloat())
+                                        .coerceIn(0.05f, 1f)
+                                } else 0f
+                                EpgProgramRow(
+                                    program = p,
+                                    isAiring = airing,
+                                    isReminded = state.isReminded(p),
+                                    airingProgress = progress,
+                                    canFocus = detail == null,
+                                    focusRequester = requester,
+                                    onFocused = {
+                                        focusedProgramDescState.value = p.description
+                                        lastSelectedProgramRef[0] = p.id
+                                    },
+                                    onMoveLeft = {
+                                        if (activeChanId != null) {
+                                            runCatching { activeChanReq.requestFocus() }
+                                            true
+                                        } else false
+                                    },
+                                    onInfoKey = {
+                                        pendingChannelPreview = null
+                                        suppressPreviewUntilRef[0] = System.currentTimeMillis() + 600L
+                                        lastSelectedProgramRef[0] = p.id
+                                        actions.showEpgDetail(p)
+                                        true
+                                    },
+                                    onClick = {
+                                        pendingChannelPreview = null
+                                        lastSelectedProgramRef[0] = p.id
+                                        if (airing && station != null && state.tuned?.id != station.id) {
+                                            actions.tune(station)
+                                        } else {
+                                            suppressPreviewUntilRef[0] = System.currentTimeMillis() + 600L
+                                            actions.showEpgDetail(p)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // Slim Enigma2 Event Info Footer (isolated recomposition scope on D-pad scroll)
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
+                    EpgEventFooter(descProvider = { focusedProgramDescState.value })
+                }
+
+                if (detail != null && station != null) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        EpgInlineDetail(
+                            station = station,
+                            program = detail,
+                            nowSec = state.clockEpochSec,
+                            isTunedChannel = state.tuned?.id == station.id,
+                            isReminded = state.isReminded(detail),
+                            onBack = {
+                                suppressPreviewUntilRef[0] = System.currentTimeMillis() + 600L
+                                pendingChannelPreview = null
+                                actions.showEpgDetail(null)
+                                focusProgTrigger++
+                            },
+                            onToggleReminder = { actions.toggleReminder(station, detail) },
+                            onWatch = { actions.tune(station) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpgEventFooter(descProvider: () -> String) {
+    val desc = descProvider()
+    val hasDesc = desc.isNotEmpty()
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(25.dp)
+            .padding(horizontal = 12.dp),
+    ) {
+        Text(
+            text = if (hasDesc) desc else "← 频道   ·   ↑↓ 节目   ·   OK 详情 / 预约 / 观看   ·   返回 关闭",
+            color = if (hasDesc) TvColors.TextSub else TvColors.TextMuted,
+            fontSize = 10.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun EpgChannelRow(
+    number: String,
+    name: String,
+    isSelected: Boolean,
+    canFocus: Boolean,
+    focusRequester: FocusRequester?,
+    onPreview: () -> Unit,
+    onMoveRight: () -> Unit,
+    onClick: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(31.dp)
+            .clip(TvShapes.Compact)
+            .background(
+                when {
+                    isFocused -> TvColors.FocusBg
+                    isSelected -> TvColors.ActiveBg
+                    else -> Color.Transparent
+                },
+            )
+            .focusProperties { this.canFocus = canFocus }
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { fs ->
+                isFocused = fs.isFocused
+                if (fs.isFocused) onPreview()
+            }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown
+                    && ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_RIGHT
+                ) {
+                    onMoveRight()
+                    true
+                } else false
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp),
+    ) {
+        if (number.isNotEmpty()) {
+            Text(
+                text = number,
+                color = when {
+                    isFocused -> TvColors.Text
+                    isSelected -> TvColors.Accent
+                    else -> TvColors.TextMuted
+                },
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.width(28.dp),
+                maxLines = 1,
+            )
+        }
+        Text(
+            text = name,
+            color = if (isFocused || !isSelected) TvColors.Text else TvColors.Accent,
+            fontSize = 12.sp,
+            fontWeight = if (isSelected || isFocused) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun EpgProgramRow(
+    program: Tvheadend.Program,
+    isAiring: Boolean,
+    isReminded: Boolean,
+    airingProgress: Float,
+    canFocus: Boolean,
+    focusRequester: FocusRequester,
+    onFocused: () -> Unit,
+    onMoveLeft: () -> Boolean,
+    onInfoKey: () -> Boolean,
+    onClick: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val rangeLabel = remember(program.start, program.end) { formatRange(program) }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(33.dp)
+            .clip(TvShapes.Compact)
+            .background(
+                when {
+                    isFocused -> TvColors.FocusBg
+                    isAiring -> TvColors.ActiveBg
+                    else -> Color.Transparent
+                },
+            )
+            .focusProperties { this.canFocus = canFocus }
+            .focusRequester(focusRequester)
+            .onFocusChanged { fs ->
+                isFocused = fs.isFocused
+                if (fs.isFocused) onFocused()
+            }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.nativeKeyEvent.keyCode) {
+                    AndroidKeyEvent.KEYCODE_DPAD_LEFT -> onMoveLeft()
+                    AndroidKeyEvent.KEYCODE_INFO -> onInfoKey()
+                    else -> false
+                }
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+    ) {
+        Text(
+            text = rangeLabel,
+            color = when {
+                isFocused -> TvColors.Text
+                isAiring -> TvColors.Accent
+                else -> TvColors.TextSub
+            },
+            fontSize = 11.sp,
+            fontWeight = if (isAiring) FontWeight.Medium else FontWeight.Normal,
+            modifier = Modifier.width(86.dp),
+            maxLines = 1,
+        )
+        Text(
+            text = program.title,
+            color = TvColors.Text,
+            fontSize = 12.5.sp,
+            fontWeight = if (isAiring || isFocused) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (isAiring) {
+            Spacer(Modifier.width(10.dp))
+            Box(
+                modifier = Modifier
+                    .width(42.dp)
+                    .height(3.dp)
+                    .clip(TvShapes.Track)
+                    .background(TvColors.Track),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(airingProgress)
+                        .clip(TvShapes.Track)
+                        .background(if (isFocused) TvColors.Text else TvColors.Accent),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "直播中",
+                color = if (isFocused) TvColors.Text else TvColors.Accent,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        } else if (isReminded) {
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(TvShapes.Track)
+                    .background(if (isFocused) TvColors.PillBg else Color(0x2AE8BE5A))
+                    .padding(horizontal = 5.dp, vertical = 1.5.dp),
+            ) {
+                Text(
+                    text = "已预约",
+                    color = if (isFocused) TvColors.Text else TvColors.Fav,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpgInlineDetail(
+    station: Tvheadend.Channel,
+    program: Tvheadend.Program,
+    nowSec: Long,
+    isTunedChannel: Boolean,
+    isReminded: Boolean,
+    onBack: () -> Unit,
+    onToggleReminder: () -> Unit,
+    onWatch: () -> Unit,
+) {
+    val primaryReq = remember { FocusRequester() }
+    val backReq = remember { FocusRequester() }
+    val watchReq = remember { FocusRequester() }
+    val isAiring = program.start <= nowSec && nowSec < program.end
+    val isUpcoming = program.start > nowSec
+    val durationMin = maxOf(1L, (program.end - program.start + 59L) / 60L)
+    val rangeLabel = remember(program.start, program.end) { formatRange(program) }
+    val statusText = when {
+        isAiring -> "正在播出"
+        isUpcoming -> {
+            val minsUntil = maxOf(1L, (program.start - nowSec + 59L) / 60L)
+            if (minsUntil >= 60L) "约 ${minsUntil / 60L} 小时后播出" else "还有 ${minsUntil} 分钟播出"
+        }
+        else -> "已播完"
+    }
+
+    LaunchedEffect(program.id) {
+        val targetReq = if (isUpcoming) primaryReq else backReq
+        repeat(10) {
+            withFrameNanos { }
+            val ok = runCatching {
+                targetReq.requestFocus()
+                true
+            }.getOrDefault(false)
+            if (ok) return@LaunchedEffect
+            delay(28L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .clip(TvShapes.Track)
+                    .background(
+                        when {
+                            isAiring -> TvColors.ActiveBg
+                            isReminded -> Color(0x2EE8BE5A)
+                            isUpcoming -> Color(0x225FA8F5)
+                            else -> TvColors.PillBg
+                        },
+                    )
+                    .padding(horizontal = 7.dp, vertical = 2.5.dp),
+            ) {
+                Text(
+                    text = if (isReminded && isUpcoming) "已预约 · $statusText" else statusText,
+                    color = when {
+                        isAiring -> TvColors.Accent
+                        isReminded -> TvColors.Fav
+                        isUpcoming -> TvColors.Accent
+                        else -> TvColors.TextSub
+                    },
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = program.title,
+                color = TvColors.Text,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = "$rangeLabel · ${durationMin}分钟",
+                color = TvColors.TextSub,
+                fontSize = 11.sp,
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.height(9.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = program.description.ifBlank { "该节目暂无详细简介，您可以预约开播提醒或返回节目单继续浏览。" },
+            color = if (program.description.isNotBlank()) TvColors.TextSub else TvColors.TextMuted,
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (isUpcoming) {
+                CompactPill(
+                    text = if (isReminded) "取消预约提醒" else "预约开播提醒",
+                    focusRequester = primaryReq,
+                    primary = !isReminded,
+                    onClick = onToggleReminder,
+                )
+            }
+            CompactPill("返回节目表", backReq, primary = !isUpcoming && isTunedChannel, onClick = onBack)
+            if (!isTunedChannel) {
+                CompactPill(
+                    text = if (isAiring) "立即观看 ${station.name}" else "切换至 ${station.name}",
+                    focusRequester = watchReq,
+                    primary = isAiring,
+                    onClick = onWatch,
+                )
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 4. Right Floating Compact Menu (~26% width, zero nested popups)
+// =============================================================================
+
+@Composable
+private fun RightMenuOsd(
+    state: TvUiState,
+    actions: TvActions,
+) {
+    val firstReq = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { firstReq.requestFocus() }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth(0.27f)
+            .widthIn(min = 232.dp, max = 268.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(26.dp)
+                .padding(horizontal = 8.dp),
+        ) {
+            Text(
+                text = "菜单",
+                color = TvColors.Text,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            if (state.serverHost.isNotEmpty()) {
+                Text(
+                    text = state.serverHost,
+                    color = TvColors.TextMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp)
+                .height(1.dp)
+                .background(TvColors.Hairline),
+        )
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+        ) {
+            MenuRow(
+                icon = "list",
+                label = "频道列表",
+                modifier = Modifier.focusRequester(firstReq),
+                onClick = { actions.setOsd(OsdMode.CHANNELS) },
+            )
+            MenuRow(
+                icon = "guide",
+                label = "电子节目单",
+                onClick = { actions.openEpg(null) },
+            )
+            MenuRow(
+                icon = "live",
+                label = "当前节目信息",
+                value = "← 键",
+                valueColor = TvColors.TextMuted,
+                onClick = { actions.setOsd(OsdMode.INFOBAR) },
+            )
+            state.tuned?.let { ch ->
+                val fav = state.isFavorite(ch)
+                MenuRow(
+                    icon = if (fav) "star-filled" else "star",
+                    label = "收藏当前频道",
+                    value = if (fav) "已收藏" else "未收藏",
+                    valueColor = if (fav) TvColors.Fav else TvColors.TextMuted,
+                    onClick = { actions.toggleFavorite(ch) },
+                )
+            }
+            MenuRow(
+                icon = "ratio",
+                label = "画面比例",
+                value = TvUiState.RATIO_LABELS.getOrElse(state.ratioIndex) { "适应" },
+                valueColor = TvColors.Accent,
+                onLeft = { actions.cycleRatio(-1) },
+                onRight = { actions.cycleRatio(1) },
+                onClick = { actions.cycleRatio(1) },
+            )
+            MenuRow(
+                icon = "decoder",
+                label = "视频解码",
+                value = TvUiState.VIDEO_DECODER_LABELS.getOrElse(state.videoDecoderMode) { "硬解优先" },
+                valueColor = TvColors.Accent,
+                onLeft = { actions.cycleVideoDecoderMode(-1) },
+                onRight = { actions.cycleVideoDecoderMode(1) },
+                onClick = { actions.cycleVideoDecoderMode(1) },
+            )
+            MenuRow(
+                icon = "audio",
+                label = "音频解码",
+                value = TvUiState.AUDIO_DECODER_LABELS.getOrElse(state.audioDecoderMode) { "软解优先" },
+                valueColor = TvColors.Accent,
+                onLeft = { actions.cycleAudioDecoderMode(-1) },
+                onRight = { actions.cycleAudioDecoderMode(1) },
+                onClick = { actions.cycleAudioDecoderMode(1) },
+            )
+            if (state.audioOptions.size > 1) {
+                val activeAudio = state.audioOptions.firstOrNull { it.selected }?.label
+                    ?: state.audioOptions.first().label
+                MenuRow(
+                    icon = "audio",
+                    label = "音轨",
+                    value = activeAudio,
+                    valueColor = TvColors.Accent,
+                    onLeft = { actions.cycleAudio(-1) },
+                    onRight = { actions.cycleAudio(1) },
+                    onClick = { actions.cycleAudio(1) },
+                )
+            }
+            val activeSub = state.subtitleOptions.firstOrNull { it.selected }?.label
+            MenuRow(
+                icon = "subtitle",
+                label = "字幕",
+                value = activeSub ?: "无可用",
+                valueColor = if (activeSub != null && activeSub != "关闭") TvColors.Accent else TvColors.TextMuted,
+                onLeft = { actions.cycleSubtitle(-1) },
+                onRight = { actions.cycleSubtitle(1) },
+                onClick = { actions.cycleSubtitle(1) },
+            )
+            MenuRow(
+                icon = "deinterlace",
+                label = "反交错",
+                value = TvUiState.DEINTERLACE_LABELS.getOrElse(state.deinterlaceMode) { "自动反交错" },
+                valueColor = if (state.deinterlaceMode == TvUiState.DEINTERLACE_OFF) TvColors.TextMuted else TvColors.Accent,
+                onLeft = { actions.cycleDeinterlace(-1) },
+                onRight = { actions.cycleDeinterlace(1) },
+                onClick = { actions.cycleDeinterlace(1) },
+            )
+            MenuRow(
+                icon = "hdr",
+                label = "HDR 输出",
+                value = TvUiState.HDR_LABELS.getOrElse(state.hdrMode) { "自动适配" },
+                valueColor = TvColors.Accent,
+                onLeft = { actions.cycleHdrMode(-1) },
+                onRight = { actions.cycleHdrMode(1) },
+                onClick = { actions.cycleHdrMode(1) },
+            )
+            MenuRow(
+                icon = "swap",
+                label = "上下键换台",
+                value = TvUiState.ZAP_DIRECTION_LABELS.getOrElse(state.zapDirection) { "下键下一台" },
+                valueColor = TvColors.Accent,
+                onLeft = { actions.cycleZapDirection(-1) },
+                onRight = { actions.cycleZapDirection(1) },
+                onClick = { actions.cycleZapDirection(1) },
+            )
+            MenuRow(
+                icon = "sync",
+                label = "刷新频道与节目单",
+                onClick = actions::resyncServer,
+            )
+            MenuRow(
+                icon = "server",
+                label = "服务器设置",
+                onClick = { actions.setOsd(OsdMode.CONNECT) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MenuRow(
+    icon: String,
+    label: String,
+    value: String? = null,
+    valueColor: Color = TvColors.TextSub,
+    modifier: Modifier = Modifier,
+    onLeft: (() -> Unit)? = null,
+    onRight: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .height(35.dp)
+            .clip(TvShapes.Row)
+            .background(if (isFocused) TvColors.FocusBg else Color.Transparent)
+            .onFocusChanged { isFocused = it.isFocused }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.nativeKeyEvent.keyCode) {
+                    AndroidKeyEvent.KEYCODE_DPAD_LEFT -> if (onLeft != null) { onLeft(); true } else false
+                    AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> if (onRight != null) { onRight(); true } else false
+                    else -> false
+                }
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+    ) {
+        TvGlyph(icon, if (isFocused) TvColors.Text else TvColors.Accent, Modifier.size(16.dp))
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = label,
+            color = TvColors.Text,
+            fontSize = 13.sp,
+            fontWeight = if (isFocused) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (value != null) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = value,
+                color = if (isFocused) TvColors.Text else valueColor,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+// =============================================================================
+// 5. Minimal Server Connection Card (No Demo Mode)
+// =============================================================================
+
+@Composable
+private fun ConnectCardOsd(
+    state: TvUiState,
+    actions: TvActions,
+) {
+    var address by remember(state.savedAddress) { mutableStateOf(state.savedAddress) }
+    var user by remember(state.savedUser) { mutableStateOf(state.savedUser) }
+    var password by remember(state.savedPassword) { mutableStateOf(state.savedPassword) }
+    var profile by remember(state.savedProfile) { mutableStateOf(state.savedProfile) }
+
+    val hostReq = remember { FocusRequester() }
+    val userReq = remember { FocusRequester() }
+    val passReq = remember { FocusRequester() }
+    val profileReq = remember { FocusRequester() }
+    val submitReq = remember { FocusRequester() }
+    val cancelReq = remember { FocusRequester() }
+    val view = LocalView.current
+
+    // Auto-focus only on non-touch TV devices after window settles (prevents Android 16 IME race on phones)
+    LaunchedEffect(Unit) {
+        delay(150)
+        withFrameNanos { }
+        if (!view.isInTouchMode) {
+            runCatching { hostReq.requestFocus() }
+        }
+    }
+
+    val submit = {
+        actions.submitConnection(address, user, password, profile)
+    }
+
+    Column(
+        modifier = Modifier
+            .widthIn(max = 412.dp)
+            .fillMaxWidth()
+            .clip(TvShapes.Panel)
+            .background(TvColors.SurfaceSolid)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 22.dp, vertical = 18.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Image(
+                painter = painterResource(id = R.drawable.tvh_icon),
+                contentDescription = null,
+                modifier = Modifier.size(28.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "连接 Tvheadend",
+                color = TvColors.Text,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        TvFormField(
+            label = "服务器地址",
+            value = address,
+            placeholder = "192.168.1.100:9981",
+            onValueChange = { address = it },
+            focusRequester = hostReq,
+            keyboardType = KeyboardType.Uri,
+            imeAction = ImeAction.Next,
+            onImeAction = { runCatching { userReq.requestFocus() } },
+        )
+
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Box(Modifier.weight(1f)) {
+                TvFormField(
+                    label = "用户名",
+                    value = user,
+                    placeholder = "可选",
+                    onValueChange = { user = it },
+                    focusRequester = userReq,
+                    imeAction = ImeAction.Next,
+                    onImeAction = { runCatching { passReq.requestFocus() } },
+                )
+            }
+            Box(Modifier.weight(1f)) {
+                TvFormField(
+                    label = "密码",
+                    value = password,
+                    placeholder = "可选",
+                    onValueChange = { password = it },
+                    focusRequester = passReq,
+                    isPassword = true,
+                    imeAction = ImeAction.Next,
+                    onImeAction = { runCatching { profileReq.requestFocus() } },
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        TvFormField(
+            label = "流配置",
+            value = profile,
+            placeholder = "pass",
+            onValueChange = { profile = it },
+            focusRequester = profileReq,
+            imeAction = ImeAction.Done,
+            onImeAction = submit,
+        )
+
+        if (!state.connectError.isNullOrEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = state.connectError,
+                color = TvColors.Error,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (state.connected) {
+                ActionButton("取消", cancelReq, primary = false, width = 88.dp, onClick = actions::cancelConnection)
+            }
+            Spacer(Modifier.weight(1f))
+            ActionButton(
+                text = if (state.connecting) "连接中…" else "连接",
+                focusRequester = submitReq,
+                primary = true,
+                width = 112.dp,
+                onClick = submit,
+            )
+        }
+    }
+}
+
+@Suppress("DEPRECATION")
+private val FieldTextStyle = TextStyle(
+    color = TvColors.Text,
+    fontSize = 13.sp,
+    lineHeight = 16.sp,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+)
+
+@Suppress("DEPRECATION")
+private val FieldPlaceholderStyle = TextStyle(
+    color = TvColors.TextMuted,
+    fontSize = 13.sp,
+    lineHeight = 16.sp,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+)
+
+@Composable
+private fun TvFormField(
+    label: String,
+    value: String,
+    placeholder: String,
+    onValueChange: (String) -> Unit,
+    focusRequester: FocusRequester,
+    isPassword: Boolean = false,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    imeAction: ImeAction = ImeAction.Next,
+    onImeAction: () -> Unit = {},
+) {
+    var isFocused by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            color = TvColors.TextSub,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Spacer(Modifier.height(4.dp))
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(35.dp)
+                .clip(TvShapes.Row)
+                .background(TvColors.FieldBg)
+                .border(
+                    width = if (isFocused) 1.4.dp else 0.8.dp,
+                    color = if (isFocused) TvColors.Accent else TvColors.FieldStroke,
+                    shape = TvShapes.Row,
+                ),
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = FieldTextStyle,
+                cursorBrush = SolidColor(TvColors.Accent),
+                visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (isPassword) KeyboardType.Password else keyboardType,
+                    imeAction = imeAction,
+                ),
+                keyboardActions = KeyboardActions(
+                    onNext = { onImeAction() },
+                    onDone = { onImeAction() },
+                ),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { isFocused = it.isFocused },
+                decorationBox = { inner ->
+                    Box(
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 10.dp),
+                    ) {
+                        if (value.isEmpty()) {
+                            Text(
+                                text = placeholder,
+                                style = FieldPlaceholderStyle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        inner()
+                    }
+                },
+            )
+        }
+    }
+}
+
+// =============================================================================
+// Shared Compact Primitives
+// =============================================================================
+
+@Composable
+private fun CompactPill(
+    text: String,
+    focusRequester: FocusRequester,
+    primary: Boolean = false,
+    onClick: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val bg = when {
+        primary && isFocused -> Color(0xFF84BEFA)
+        primary -> TvColors.Accent
+        isFocused -> TvColors.FocusBg
+        else -> TvColors.PillBg
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .height(26.dp)
+            .clip(TvShapes.Compact)
+            .background(bg)
+            .focusRequester(focusRequester)
+            .onFocusChanged { isFocused = it.isFocused }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp),
+    ) {
+        Text(
+            text = text,
+            color = if (primary) TvColors.OnAccent else TvColors.Text,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun ActionButton(
+    text: String,
+    focusRequester: FocusRequester,
+    primary: Boolean,
+    width: Dp,
+    fontSize: TextUnit = 13.sp,
+    onClick: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val bg = when {
+        primary && isFocused -> Color(0xFF8CC3FA)
+        primary -> TvColors.Accent
+        isFocused -> TvColors.FocusBg
+        else -> TvColors.PillBg
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .width(width)
+            .height(36.dp)
+            .clip(TvShapes.Row)
+            .background(bg)
+            .focusRequester(focusRequester)
+            .onFocusChanged { isFocused = it.isFocused }
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = text,
+            color = if (primary) TvColors.OnAccent else TvColors.Text,
+            fontSize = fontSize,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun StatusPill(
+    text: String,
+    isError: Boolean,
+    onClick: (() -> Unit)?,
+) {
+    val mod = Modifier
+        .clip(TvShapes.Row)
+        .background(if (isError) TvColors.SurfaceSolid else TvColors.Surface)
+        .border(0.8.dp, TvColors.Edge, TvShapes.Row)
+        .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+        .padding(horizontal = 14.dp, vertical = if (isError) 9.dp else 7.dp)
+
+    Box(modifier = mod) {
+        Text(
+            text = text,
+            color = if (isError) TvColors.Error else TvColors.TextSub,
+            fontSize = if (isError) 13.sp else 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun HairlineVertical(height: Dp, horizontalPadding: Dp) {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = horizontalPadding)
+            .width(1.dp)
+            .height(height)
+            .background(TvColors.Hairline),
+    )
+}

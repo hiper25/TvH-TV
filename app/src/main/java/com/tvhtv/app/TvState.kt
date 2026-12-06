@@ -1,0 +1,170 @@
+package com.tvhtv.app
+
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
+import androidx.media3.common.TrackGroup
+
+enum class OsdMode {
+    NONE,
+    INFOBAR,
+    CHANNELS,
+    EPG,
+    MENU,
+    CONNECT,
+}
+
+@Immutable
+data class AudioOption(
+    val group: TrackGroup,
+    val index: Int,
+    val label: String,
+    val selected: Boolean,
+    val signature: String = "",
+    val qualityScore: Int = 0,
+)
+
+@Immutable
+data class SubtitleOption(
+    val group: TrackGroup?,
+    val index: Int,
+    val label: String,
+    val selected: Boolean,
+    val signature: String = "",
+)
+
+@Immutable
+data class ProgramAlert(
+    val channelName: String,
+    val channelNumber: String,
+    val current: Tvheadend.Program,
+    val next: Tvheadend.Program?,
+    val isReminder: Boolean = false,
+)
+
+@Immutable
+data class TvUiState(
+    val osd: OsdMode = OsdMode.NONE,
+    val connected: Boolean = false,
+    val serverHost: String = "",
+    val savedAddress: String = "",
+    val savedUser: String = "",
+    val savedPassword: String = "",
+    val savedProfile: String = "pass",
+    val connecting: Boolean = false,
+    val connectError: String? = null,
+    val channels: List<Tvheadend.Channel> = emptyList(),
+    val tuned: Tvheadend.Channel? = null,
+    val filter: String = FILTER_ALL,
+    val favorites: Set<String> = emptySet(),
+    val reminders: Set<String> = emptySet(),
+    val guide: Map<String, List<Tvheadend.Program>> = emptyMap(),
+    val guideOffset: Int = 0,
+    val loadingGuide: Boolean = false,
+    val guideError: String? = null,
+    val epgChannelId: String? = null,
+    val epgDetail: Tvheadend.Program? = null,
+    val ratioIndex: Int = 0,
+    val audioOptions: List<AudioOption> = emptyList(),
+    val subtitleOptions: List<SubtitleOption> = emptyList(),
+    val deinterlaceMode: Int = 0,
+    val hdrMode: Int = 0,
+    val videoDecoderMode: Int = 0,
+    val audioDecoderMode: Int = 0,
+    val zapDirection: Int = ZAP_DOWN_NEXT,
+    val streamMeta: String = "",
+    val statusMessage: String? = null,
+    val statusRetry: Boolean = false,
+    val badgeText: String? = null,
+    val programAlert: ProgramAlert? = null,
+    val clockEpochSec: Long = System.currentTimeMillis() / 1000L,
+) {
+    companion object {
+        const val FILTER_ALL = "all"
+        const val FILTER_FAV = "favorites"
+        const val DEINTERLACE_AUTO = 0
+        const val DEINTERLACE_GPU = 1
+        const val DEINTERLACE_OFF = 2
+        const val HDR_AUTO = 0
+        const val HDR_FORCE_SDR = 1
+        const val HDR_PREFER_NATIVE = 2
+        const val VIDEO_DECODER_HARDWARE = 0
+        const val VIDEO_DECODER_SOFTWARE = 1
+        const val AUDIO_DECODER_SOFTWARE = 0
+        const val AUDIO_DECODER_HARDWARE = 1
+        const val ZAP_DOWN_NEXT = 0
+        const val ZAP_UP_NEXT = 1
+        val RATIO_LABELS = listOf("适应", "填充", "拉伸")
+        val DEINTERLACE_LABELS = listOf("自动反交错", "强制反交错", "关闭")
+        val HDR_LABELS = listOf("自动适配", "强制转SDR", "原生HDR")
+        val VIDEO_DECODER_LABELS = listOf("硬解优先", "软解优先")
+        val AUDIO_DECODER_LABELS = listOf("软解优先", "硬解优先")
+        val ZAP_DIRECTION_LABELS = listOf("下键下一台", "上键下一台")
+    }
+
+    fun favoriteKey(channel: Tvheadend.Channel): String = "$savedAddress|${channel.id}"
+
+    fun isFavorite(channel: Tvheadend.Channel?): Boolean =
+        channel != null && connected && favorites.contains(favoriteKey(channel))
+
+    fun reminderKey(program: Tvheadend.Program): String =
+        "${program.channelId}|${program.start}|${program.title}"
+
+    fun isReminded(program: Tvheadend.Program): Boolean =
+        reminders.contains(reminderKey(program))
+
+    fun categories(): List<Pair<String, String>> {
+        val map = LinkedHashMap<String, String>()
+        map[FILTER_ALL] = "全部频道"
+        map[FILTER_FAV] = "我的收藏"
+        for (ch in channels) {
+            for (tag in ch.tags) {
+                map["tag:$tag"] = tag
+            }
+        }
+        return map.entries.map { it.key to it.value }
+    }
+
+    fun visibleChannels(activeFilter: String = filter): List<Tvheadend.Channel> {
+        if (activeFilter == FILTER_ALL) return channels
+        return channels.filter { ch ->
+            when {
+                activeFilter == FILTER_FAV -> isFavorite(ch)
+                activeFilter.startsWith("tag:") -> ch.tags.contains(activeFilter.substring(4))
+                else -> true
+            }
+        }
+    }
+
+    fun currentProgram(channelId: String, nowSec: Long = clockEpochSec): Tvheadend.Program? =
+        guide[channelId]?.firstOrNull { it.start <= nowSec && nowSec < it.end }
+
+    fun nextProgram(channelId: String, nowSec: Long = clockEpochSec): Tvheadend.Program? =
+        guide[channelId]?.firstOrNull { it.start > nowSec }
+}
+
+@Stable
+interface TvActions {
+    fun setOsd(mode: OsdMode)
+    fun selectFilter(filter: String)
+    fun tune(channel: Tvheadend.Channel)
+    fun toggleFavorite(channel: Tvheadend.Channel)
+    fun toggleReminder(channel: Tvheadend.Channel, program: Tvheadend.Program)
+    fun openEpg(channelId: String?)
+    fun selectEpgChannel(channelId: String)
+    fun shiftGuideDay(delta: Int)
+    fun refreshGuide()
+    fun showEpgDetail(program: Tvheadend.Program?)
+    fun cycleRatio(delta: Int)
+    fun cycleAudio(delta: Int)
+    fun cycleSubtitle(delta: Int)
+    fun cycleDeinterlace(delta: Int)
+    fun cycleHdrMode(delta: Int)
+    fun cycleVideoDecoderMode(delta: Int)
+    fun cycleAudioDecoderMode(delta: Int)
+    fun cycleZapDirection(delta: Int)
+    fun resyncServer()
+    fun retryPlayback()
+    fun submitConnection(address: String, user: String, password: String, profile: String)
+    fun cancelConnection()
+    fun showNotice(message: String)
+}
