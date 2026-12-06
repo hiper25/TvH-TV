@@ -1,7 +1,10 @@
 package com.tvhtv.app
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Build
@@ -17,6 +20,7 @@ import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -77,6 +81,7 @@ class MainActivity : ComponentActivity(), TvActions {
     private var activeAudioDecoderName: String? = null
     private var activeChannelId: String? = null
     private var streamStartMs: Long = 0L
+    private var lastStreamStartRequestMs: Long = 0L
     private var loggedCuesForStream: Boolean = false
     private var lastObservedChannelId: String? = null
     private var lastObservedProgramKey: String? = null
@@ -96,10 +101,32 @@ class MainActivity : ComponentActivity(), TvActions {
     private var lastBackMs: Long = 0L
     private var connectionRequest: Int = 0
     private var playbackRequest: Int = 0
+    private var streamRetryAttempt: Int = 0
     private var guideRequest: Int = 0
     private var dvrRequest: Int = 0
     private var updateRequest: Int = 0
     private var resumed: Boolean = false
+    private var screenReceiverRegistered: Boolean = false
+
+    private val screenWakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_ON) return
+            uiHandler.removeCallbacks(screenWakeRefreshTask)
+            uiHandler.postDelayed(screenWakeRefreshTask, 450L)
+        }
+    }
+    private val screenWakeRefreshTask = Runnable {
+        if (!resumed || isDestroyed) return@Runnable
+        if (System.currentTimeMillis() - lastStreamStartRequestMs < 2_500L) return@Runnable
+        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null)) {
+            startStream(resetRetries = true)
+        }
+    }
+    private val streamRetryTask = Runnable {
+        if (resumed && !isDestroyed && uiState.connected && (uiState.tuned != null || uiState.playingRecording != null)) {
+            startStream(resetRetries = false)
+        }
+    }
 
     private var uiState by mutableStateOf(TvUiState())
 
@@ -319,6 +346,15 @@ class MainActivity : ComponentActivity(), TvActions {
         if (!savedUpdateAutoDisabled) {
             uiHandler.postDelayed(startupUpdateCheckTask, 5_000L)
         }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenWakeReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_ON),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenReceiverRegistered = true
+        }
     }
 
     override fun onResume() {
@@ -326,8 +362,17 @@ class MainActivity : ComponentActivity(), TvActions {
         resumed = true
         window.decorView.post { hideSystemBars() }
         if (uiState.osd == OsdMode.CONNECT) startLanConfigServer()
-        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && player == null) {
-            startStream()
+        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null)) {
+            val exo = player
+            val needsRestart = exo == null
+                || exo.playerError != null
+                || exo.playbackState == Player.STATE_IDLE
+                || exo.playbackState == Player.STATE_ENDED
+                || uiState.osd == OsdMode.PLAYBACK_ERROR
+                || uiState.statusRetry
+            if (needsRestart) {
+                startStream(resetRetries = true)
+            }
         }
         val pendingApk = pendingUpdateApk
         if (pendingApk != null && pendingApk.exists()) {
@@ -340,15 +385,30 @@ class MainActivity : ComponentActivity(), TvActions {
         uiHandler.post(tickerTask)
     }
 
+    override fun onPause() {
+        super.onPause()
+        resumed = false
+        uiHandler.removeCallbacks(tickerTask)
+        uiHandler.removeCallbacks(screenWakeRefreshTask)
+        uiHandler.removeCallbacks(streamRetryTask)
+        releasePlayer()
+    }
+
     override fun onStop() {
         super.onStop()
         resumed = false
         uiHandler.removeCallbacks(tickerTask)
+        uiHandler.removeCallbacks(screenWakeRefreshTask)
+        uiHandler.removeCallbacks(streamRetryTask)
         stopLanConfigServer()
         releasePlayer()
     }
 
     override fun onDestroy() {
+        if (screenReceiverRegistered) {
+            screenReceiverRegistered = false
+            runCatching { unregisterReceiver(screenWakeReceiver) }
+        }
         stopLanConfigServer()
         uiHandler.removeCallbacksAndMessages(null)
         worker.shutdownNow()
@@ -470,6 +530,8 @@ class MainActivity : ComponentActivity(), TvActions {
             clockEpochSec = epochSec(),
         )
         if (mode == OsdMode.CONNECT) {
+            uiHandler.removeCallbacks(streamRetryTask)
+            uiState = uiState.copy(streamLoading = false, streamLoadingText = null)
             startLanConfigServer()
         } else if (mode == OsdMode.INFOBAR) {
             uiHandler.postDelayed(hideInfobarTask, INFOBAR_TIMEOUT_MS)
@@ -840,7 +902,11 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun retryPlayback() {
-        startStream()
+        startStream(resetRetries = true)
+    }
+
+    override fun exitApp() {
+        finish()
     }
 
     override fun submitConnection(
@@ -1203,15 +1269,33 @@ class MainActivity : ComponentActivity(), TvActions {
         }
     }
 
-    private fun startStream() {
-        releasePlayer()
+    private fun startStream(resetRetries: Boolean = true) {
+        uiHandler.removeCallbacks(streamRetryTask)
+        uiHandler.removeCallbacks(screenWakeRefreshTask)
+        lastStreamStartRequestMs = System.currentTimeMillis()
+        if (resetRetries) {
+            streamRetryAttempt = 0
+        }
+        releasePlayer(keepRetryState = !resetRetries)
         if (!resumed) return
         val rec = uiState.playingRecording
         val ch = uiState.tuned
         if (rec == null && ch == null) return
 
         val gen = playbackRequest
-        uiState = uiState.copy(statusMessage = "正在缓冲…", statusRetry = false)
+        val loadingLabel = if (streamRetryAttempt > 0) {
+            "正在重新连接 ($streamRetryAttempt/${STREAM_RETRY_DELAYS_MS.size})…"
+        } else {
+            "正在缓冲…"
+        }
+        uiState = uiState.copy(
+            osd = if (uiState.osd == OsdMode.PLAYBACK_ERROR) OsdMode.NONE else uiState.osd,
+            streamLoading = true,
+            streamLoadingText = loadingLabel,
+            playbackErrorMessage = null,
+            statusMessage = null,
+            statusRetry = false,
+        )
         worker.execute {
             try {
                 val stream: Tvheadend.Stream
@@ -1238,10 +1322,42 @@ class MainActivity : ComponentActivity(), TvActions {
             } catch (e: Exception) {
                 uiHandler.post {
                     if (gen == playbackRequest && resumed) {
-                        uiState = uiState.copy(statusMessage = e.message ?: "获取播放流失败", statusRetry = true)
+                        scheduleStreamRetryOrFail(
+                            reason = e.message ?: "无法获取播放流，请检查网络或服务端连接",
+                            allowRetry = true,
+                        )
                     }
                 }
             }
+        }
+    }
+
+    private fun scheduleStreamRetryOrFail(reason: String, allowRetry: Boolean = true) {
+        if (!resumed || isDestroyed) return
+        if (allowRetry && streamRetryAttempt < STREAM_RETRY_DELAYS_MS.size) {
+            val delayMs = STREAM_RETRY_DELAYS_MS[streamRetryAttempt]
+            streamRetryAttempt++
+            releasePlayer(keepRetryState = true)
+            uiState = uiState.copy(
+                osd = if (uiState.osd == OsdMode.PLAYBACK_ERROR) OsdMode.NONE else uiState.osd,
+                streamLoading = true,
+                streamLoadingText = "正在重新连接 ($streamRetryAttempt/${STREAM_RETRY_DELAYS_MS.size})…",
+                playbackErrorMessage = null,
+                statusMessage = null,
+                statusRetry = false,
+            )
+            uiHandler.removeCallbacks(streamRetryTask)
+            uiHandler.postDelayed(streamRetryTask, delayMs)
+        } else {
+            releasePlayer(keepRetryState = false)
+            uiState = uiState.copy(
+                osd = if (uiState.osd == OsdMode.CONNECT || uiState.osd == OsdMode.UPDATE) uiState.osd else OsdMode.PLAYBACK_ERROR,
+                streamLoading = false,
+                streamLoadingText = null,
+                playbackErrorMessage = reason,
+                statusMessage = null,
+                statusRetry = true,
+            )
         }
     }
 
@@ -1355,22 +1471,46 @@ class MainActivity : ComponentActivity(), TvActions {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
                     Player.STATE_READY -> {
+                        streamRetryAttempt = 0
+                        uiHandler.removeCallbacks(streamRetryTask)
                         uiHandler.removeCallbacks(bufferingWatchdogTask)
                         val elapsed = System.currentTimeMillis() - streamStartMs
                         Log.i(
                             "TvH-Diag",
                             "STATE_READY in ${elapsed}ms video=${exo.videoFormat?.sampleMimeType} ${exo.videoSize.width}x${exo.videoSize.height} audio=${exo.audioFormat?.sampleMimeType} ch=${exo.audioFormat?.channelCount} gpuDeint=$activeDeinterlaceEffect hwTvDeint=$hasHardwareTvDeinterlacer",
                         )
-                        uiState = uiState.copy(statusMessage = null, statusRetry = false)
+                        uiState = uiState.copy(
+                            osd = if (uiState.osd == OsdMode.PLAYBACK_ERROR) OsdMode.NONE else uiState.osd,
+                            streamLoading = false,
+                            streamLoadingText = null,
+                            playbackErrorMessage = null,
+                            statusMessage = null,
+                            statusRetry = false,
+                        )
                         updateVideoFormatState(exo, channelId, exo.videoSize.height, activeHdrMode)
                     }
                     Player.STATE_BUFFERING -> {
-                        uiState = uiState.copy(statusMessage = "正在缓冲…", statusRetry = false)
+                        val loadingLabel = if (streamRetryAttempt > 0) {
+                            "正在重新连接 ($streamRetryAttempt/${STREAM_RETRY_DELAYS_MS.size})…"
+                        } else {
+                            "正在缓冲…"
+                        }
+                        uiState = uiState.copy(
+                            streamLoading = true,
+                            streamLoadingText = loadingLabel,
+                            statusMessage = null,
+                            statusRetry = false,
+                        )
                         armBufferingWatchdog()
                     }
                     Player.STATE_ENDED -> {
                         uiHandler.removeCallbacks(bufferingWatchdogTask)
-                        uiState = uiState.copy(statusMessage = "直播已中断 · 按确认重试", statusRetry = true)
+                        if (uiState.playingRecording != null) {
+                            showNotice("录像播放完毕")
+                            stopRecordingPlayback()
+                        } else {
+                            scheduleStreamRetryOrFail("直播流已中断，多次重连仍未恢复", allowRetry = true)
+                        }
                     }
                     else -> Unit
                 }
@@ -1408,22 +1548,24 @@ class MainActivity : ComponentActivity(), TvActions {
                 if (activeDeinterlaceEffect && !deinterlaceFailed && activeChannelId == channelId) {
                     deinterlaceFailed = true
                     if (resumed) {
-                        uiHandler.post { if (resumed && activeChannelId == channelId) startStream() }
+                        uiHandler.post { if (resumed && activeChannelId == channelId) startStream(resetRetries = true) }
                         return
                     }
                 }
                 if (isAudioFallbackError(error) && tryFallbackAudio(exo, "音轨不兼容")) {
                     return
                 }
-                val msg = if (
-                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
-                    || error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
-                ) {
-                    "无法解码当前流 · 请在菜单更换流配置"
+                if (error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED) {
+                    scheduleStreamRetryOrFail(
+                        reason = "当前流编码格式不受支持，请在菜单更换流配置或解码器",
+                        allowRetry = false,
+                    )
                 } else {
-                    "播放失败 · 按确认重试"
+                    scheduleStreamRetryOrFail(
+                        reason = "多次尝试重连均未成功，请检查网络连接或服务端状态",
+                        allowRetry = true,
+                    )
                 }
-                uiState = uiState.copy(statusMessage = msg, statusRetry = true)
             }
         })
 
@@ -1444,7 +1586,9 @@ class MainActivity : ComponentActivity(), TvActions {
         if (activeDeinterlaceEffect && !deinterlaceFailed) {
             deinterlaceFailed = true
             showNotice("GPU反交错缓冲较慢，已切回硬解")
-            startStream()
+            startStream(resetRetries = true)
+        } else {
+            scheduleStreamRetryOrFail("连接超时，流媒体长时间无响应", allowRetry = true)
         }
     }
 
@@ -1513,9 +1657,13 @@ class MainActivity : ComponentActivity(), TvActions {
         }
     }
 
-    private fun releasePlayer() {
+    private fun releasePlayer(keepRetryState: Boolean = false) {
         playbackRequest++
         uiHandler.removeCallbacks(bufferingWatchdogTask)
+        if (!keepRetryState) {
+            uiHandler.removeCallbacks(streamRetryTask)
+            streamRetryAttempt = 0
+        }
         BroadcastVideo.applyWindowHdrMode(this, false)
         lastRawCues = emptyList()
         subtitleOverlay?.setCues(emptyList())
@@ -2009,7 +2157,8 @@ class MainActivity : ComponentActivity(), TvActions {
         private const val UPDATE_TOAST_TIMEOUT_MS = 15_000L
         private const val DIGIT_COMMIT_MS = 900L
         private const val EXIT_CONFIRM_MS = 2000L
-        private const val BUFFERING_WATCHDOG_MS = 7000L
+        private const val BUFFERING_WATCHDOG_MS = 9000L
+        private val STREAM_RETRY_DELAYS_MS = longArrayOf(1200L, 2000L, 3000L, 4000L)
 
         private fun epochSec(): Long = System.currentTimeMillis() / 1000L
 

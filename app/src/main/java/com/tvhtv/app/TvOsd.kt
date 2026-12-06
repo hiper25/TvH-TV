@@ -35,6 +35,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -203,6 +204,18 @@ fun TvOsdOverlay(
             }
         }
 
+        // 4c. Centered Playback Failure Dialog (shown only after auto-retries are exhausted)
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.PLAYBACK_ERROR,
+            enter = ConnectEnter,
+            exit = ConnectExit,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+        ) {
+            PlaybackErrorDialogOsd(state = state, actions = actions)
+        }
+
         // 5. Minimal Server Connection Card (first run or explicit server setup)
         AnimatedVisibility(
             visible = state.osd == OsdMode.CONNECT,
@@ -216,21 +229,29 @@ fun TvOsdOverlay(
             ConnectCardOsd(state = state, actions = actions)
         }
 
-        // Non-intrusive playback error pill (centered ONLY on fatal playback error)
-        val showCenterError = !state.statusMessage.isNullOrEmpty()
-            && state.statusRetry
-            && state.osd != OsdMode.CONNECT
+        // Centered spinning loading/reconnecting pill (only on live canvas, debounced for fast zaps)
+        val canShowSpinner = state.streamLoading
+            && (state.osd == OsdMode.NONE || state.osd == OsdMode.INFOBAR)
+        val loadingLabel = state.streamLoadingText ?: "正在缓冲…"
+        val isReconnecting = loadingLabel.contains("重新连接")
+        var spinnerVisible by remember { mutableStateOf(false) }
+        LaunchedEffect(canShowSpinner, isReconnecting) {
+            if (!canShowSpinner) {
+                spinnerVisible = false
+            } else if (isReconnecting) {
+                spinnerVisible = true
+            } else {
+                delay(320L)
+                spinnerVisible = true
+            }
+        }
         AnimatedVisibility(
-            visible = showCenterError,
+            visible = canShowSpinner && spinnerVisible,
             enter = PillEnter,
             exit = PillExit,
             modifier = Modifier.align(Alignment.Center),
         ) {
-            StatusPill(
-                text = state.statusMessage.orEmpty(),
-                isError = true,
-                onClick = actions::retryPlayback,
-            )
+            StreamLoadingOverlay(label = loadingLabel)
         }
 
         // Single clean top-right slot: Program-change EPG card, Update toast, or status/badge pill (never overlaps!)
@@ -278,6 +299,7 @@ fun TvOsdOverlay(
                 && !state.statusRetry
                 && state.osd != OsdMode.CONNECT
                 && state.osd != OsdMode.UPDATE
+                && state.osd != OsdMode.PLAYBACK_ERROR
                 && state.osd != OsdMode.MENU -> state.statusMessage
             else -> null
         }
@@ -2398,6 +2420,129 @@ private fun UpdateDialogOsd(
 }
 
 @Composable
+private fun StreamLoadingOverlay(label: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .padding(horizontal = 18.dp, vertical = 11.dp),
+    ) {
+        CircularProgressIndicator(
+            color = TvColors.Accent,
+            trackColor = TvColors.Track,
+            strokeWidth = 2.2.dp,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(11.dp))
+        Text(
+            text = label,
+            color = TvColors.Text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PlaybackErrorDialogOsd(
+    state: TvUiState,
+    actions: TvActions,
+) {
+    val retryReq = remember { FocusRequester() }
+    val channelsReq = remember { FocusRequester() }
+    val exitReq = remember { FocusRequester() }
+    val targetName = state.playingRecording?.title ?: state.tuned?.name.orEmpty()
+
+    LaunchedEffect(state.osd, state.playbackErrorMessage) {
+        repeat(6) {
+            withFrameNanos { }
+            val ok = runCatching {
+                retryReq.requestFocus()
+                true
+            }.getOrDefault(false)
+            if (ok) return@LaunchedEffect
+            delay(24L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .widthIn(min = 380.dp, max = 460.dp)
+            .fillMaxWidth()
+            .clip(TvShapes.Panel)
+            .background(TvColors.SurfaceSolid)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            TvGlyph("alert", TvColors.Error, Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "播放失败",
+                color = TvColors.Text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+            )
+            if (targetName.isNotEmpty()) {
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = targetName,
+                    color = TvColors.TextMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
+        Spacer(Modifier.height(10.dp))
+
+        Text(
+            text = state.playbackErrorMessage ?: "多次尝试重连均未成功，请检查网络连接或服务端状态。",
+            color = TvColors.TextSub,
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+        )
+
+        Spacer(Modifier.height(16.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            CompactPill(
+                text = "重新连接",
+                focusRequester = retryReq,
+                primary = true,
+                onClick = actions::retryPlayback,
+            )
+            if (state.channels.size > 1) {
+                CompactPill(
+                    text = "切换频道",
+                    focusRequester = channelsReq,
+                    onClick = { actions.setOsd(OsdMode.CHANNELS) },
+                )
+            }
+            CompactPill(
+                text = "退出软件",
+                focusRequester = exitReq,
+                onClick = actions::exitApp,
+            )
+        }
+    }
+}
+
+@Composable
 private fun MenuRow(
     icon: String,
     label: String,
@@ -2868,31 +3013,6 @@ private fun ActionButton(
             fontSize = fontSize,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun StatusPill(
-    text: String,
-    isError: Boolean,
-    onClick: (() -> Unit)?,
-) {
-    val mod = Modifier
-        .clip(TvShapes.Row)
-        .background(if (isError) TvColors.SurfaceSolid else TvColors.Surface)
-        .border(0.8.dp, TvColors.Edge, TvShapes.Row)
-        .let { if (onClick != null) it.clickable(onClick = onClick) else it }
-        .padding(horizontal = 14.dp, vertical = if (isError) 9.dp else 7.dp)
-
-    Box(modifier = mod) {
-        Text(
-            text = text,
-            color = if (isError) TvColors.Error else TvColors.TextSub,
-            fontSize = if (isError) 13.sp else 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }

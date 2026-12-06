@@ -12,6 +12,7 @@ enum class OsdMode {
     RECORDINGS,
     MENU,
     UPDATE,
+    PLAYBACK_ERROR,
     CONNECT,
 }
 
@@ -83,6 +84,9 @@ data class TvUiState(
     val zapDirection: Int = ZAP_DOWN_NEXT,
     val backRecallEnabled: Boolean = true,
     val streamMeta: String = "",
+    val streamLoading: Boolean = false,
+    val streamLoadingText: String? = null,
+    val playbackErrorMessage: String? = null,
     val statusMessage: String? = null,
     val statusRetry: Boolean = false,
     val badgeText: String? = null,
@@ -204,6 +208,7 @@ interface TvActions {
     fun toggleBackRecall()
     fun resyncServer()
     fun retryPlayback()
+    fun exitApp()
     fun submitConnection(
         address: String,
         user: String,

@@ -290,6 +290,11 @@ fun TvGlyph(
                 path2.moveTo(t1.x, t1.y); path2.lineTo(t2.x, t2.y); path2.lineTo(t3.x, t3.y); path2.lineTo(t4.x, t4.y)
                 drawPath(path2, tint, style = stroke)
             }
+            "alert" -> {
+                drawCircle(tint, 8.5f * s, pt(12f, 12f), style = stroke)
+                drawLine(tint, pt(12f, 7.5f), pt(12f, 13f), stroke.width, StrokeCap.Round)
+                drawCircle(tint, 1.15f * s, pt(12f, 16.4f), style = Fill)
+            }
             "sync" -> {
                 drawArc(
                     color = tint,
