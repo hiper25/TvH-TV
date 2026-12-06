@@ -61,6 +61,7 @@
 </p>
 
 - **Tvheadend 原生录制回看（DVR）**：菜单进入「录制回看」查看预约中、录制中与已完成录像，按 `OK` 直接点播（支持 `← / →` 快退/快进 15 秒、`OK` 暂停/继续、`返回` 回到直播），按 `→` 或删除键取消/删除录像。
+- **应用内检查更新（GitHub Releases）**：检测到新版本时在右上角静默提示版本与更新内容，按 `OK`（或从右侧菜单进入「检查更新」）可选择 **`更新`**、**`忽略`**、**`本次版本不更新`** 或 **`永久不更新`**。
 
 ## 遥控器按键
 
@@ -126,6 +127,7 @@ app/build/outputs/apk/release/app-release.apk
 | [BroadcastVideo.kt](app/src/main/java/com/tvhtv/app/BroadcastVideo.kt) | 音视频解码器选择、FFmpeg 音频集成、硬解/GPU 反交错、HDR 适配与 DVB 字幕比例修正 |
 | [Tvheadend.java](app/src/main/java/com/tvhtv/app/Tvheadend.java) | Tvheadend HTTP/Digest API（频道、EPG、播放凭据、DVR 预约/取消/回看流） |
 | [ExternalSources.kt](app/src/main/java/com/tvhtv/app/ExternalSources.kt) | 外部 M3U 解析与低内存流式 XMLTV（`.xml` / `.xml.gz`）解析器 |
+| [AppUpdater.kt](app/src/main/java/com/tvhtv/app/AppUpdater.kt) | GitHub Releases 版本检测、带进度下载与安装调用 |
 | [LanConfigServer.kt](app/src/main/java/com/tvhtv/app/LanConfigServer.kt) | 按需启停的局域网扫码配置微服务器 |
 | [QrCode.kt](app/src/main/java/com/tvhtv/app/QrCode.kt) | 零依赖纯 Kotlin ISO/IEC 18004 二维码编码器 |
 | [TvState.kt](app/src/main/java/com/tvhtv/app/TvState.kt) | 不可变 Compose UI 状态与交互接口 |

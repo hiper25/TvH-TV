@@ -10,6 +10,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,6 +59,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.PlatformTextStyle
@@ -187,6 +189,20 @@ fun TvOsdOverlay(
             RightMenuOsd(state = state, actions = actions)
         }
 
+        // 4b. Centered Software Update Dialog (4 options: 更新 / 忽略 / 本次版本不更新 / 永久不更新)
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.UPDATE && state.availableUpdate != null,
+            enter = ConnectEnter,
+            exit = ConnectExit,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+        ) {
+            state.availableUpdate?.let {
+                UpdateDialogOsd(state = state, release = it, actions = actions)
+            }
+        }
+
         // 5. Minimal Server Connection Card (first run or explicit server setup)
         AnimatedVisibility(
             visible = state.osd == OsdMode.CONNECT,
@@ -217,8 +233,13 @@ fun TvOsdOverlay(
             )
         }
 
-        // Single clean top-right slot: Program-change EPG card, or status/badge pill (never overlaps!)
+        // Single clean top-right slot: Program-change EPG card, Update toast, or status/badge pill (never overlaps!)
         val showProgramAlert = state.programAlert != null
+            && state.osd == OsdMode.NONE
+            && state.badgeText.isNullOrEmpty()
+        val showUpdateCard = !showProgramAlert
+            && state.showUpdateToast
+            && state.availableUpdate != null
             && state.osd == OsdMode.NONE
             && state.badgeText.isNullOrEmpty()
         AnimatedVisibility(
@@ -232,12 +253,31 @@ fun TvOsdOverlay(
             state.programAlert?.let { ProgramAlertCard(alert = it) }
         }
 
+        AnimatedVisibility(
+            visible = showUpdateCard,
+            enter = BadgeEnter,
+            exit = BadgeExit,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 18.dp, end = 22.dp),
+        ) {
+            state.availableUpdate?.let {
+                UpdateAlertCard(
+                    release = it,
+                    currentVersion = state.appVersion,
+                    onClick = actions::openUpdateDialog,
+                )
+            }
+        }
+
         val topRightText = when {
             !state.badgeText.isNullOrEmpty() -> state.badgeText
             !showProgramAlert
+                && !showUpdateCard
                 && !state.statusMessage.isNullOrEmpty()
                 && !state.statusRetry
                 && state.osd != OsdMode.CONNECT
+                && state.osd != OsdMode.UPDATE
                 && state.osd != OsdMode.MENU -> state.statusMessage
             else -> null
         }
@@ -2133,10 +2173,225 @@ private fun RightMenuOsd(
                 label = "刷新频道与节目单",
                 onClick = actions::resyncServer,
             )
+            val updateValue = when {
+                state.checkingUpdate -> "检查中…"
+                state.availableUpdate != null -> "有新版本 ${state.availableUpdate.tag}"
+                state.updateAutoCheckDisabled -> "已关闭"
+                else -> "v${state.appVersion}"
+            }
+            MenuRow(
+                icon = "update",
+                label = "检查更新",
+                value = updateValue,
+                valueColor = if (state.availableUpdate != null) TvColors.Accent else TvColors.TextMuted,
+                onClick = { actions.checkForUpdate(manual = true) },
+            )
             MenuRow(
                 icon = "server",
                 label = "源与扫码配置",
                 onClick = { actions.setOsd(OsdMode.CONNECT) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun UpdateAlertCard(
+    release: ReleaseInfo,
+    currentVersion: String,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .widthIn(min = 270.dp, max = 340.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .pointerInput(onClick) { detectTapGestures { onClick() } }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            TvGlyph("update", TvColors.Accent, Modifier.size(13.dp))
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = "发现新版本",
+                color = TvColors.Accent,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "v$currentVersion → ${release.tag}",
+                color = TvColors.TextSub,
+                fontSize = 11.sp,
+                maxLines = 1,
+            )
+        }
+        if (release.notes.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = release.notes,
+                color = TvColors.TextSub,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(7.dp))
+        Text(
+            text = "按 OK / 回车查看详情与更新选项",
+            color = TvColors.Text,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun UpdateDialogOsd(
+    state: TvUiState,
+    release: ReleaseInfo,
+    actions: TvActions,
+) {
+    val updateReq = remember { FocusRequester() }
+    val ignoreReq = remember { FocusRequester() }
+    val skipReq = remember { FocusRequester() }
+    val disableReq = remember { FocusRequester() }
+
+    LaunchedEffect(release.tag) {
+        repeat(6) {
+            withFrameNanos { }
+            val ok = runCatching {
+                updateReq.requestFocus()
+                true
+            }.getOrDefault(false)
+            if (ok) return@LaunchedEffect
+            delay(24L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .widthIn(min = 420.dp, max = 500.dp)
+            .fillMaxWidth()
+            .clip(TvShapes.Panel)
+            .background(TvColors.SurfaceSolid)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            TvGlyph("update", TvColors.Accent, Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "发现新版本 ${release.tag}",
+                color = TvColors.Text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "当前 v${state.appVersion}",
+                color = TvColors.TextMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
+        Spacer(Modifier.height(10.dp))
+
+        Text(
+            text = release.notes.ifBlank { "本次版本包含体验优化与问题修复。" },
+            color = TvColors.TextSub,
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp, max = 168.dp)
+                .verticalScroll(rememberScrollState()),
+        )
+
+        if (state.downloadingUpdate) {
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "正在下载更新…",
+                    color = TvColors.Accent,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${state.updateProgress}%",
+                    color = TvColors.Text,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            Spacer(Modifier.height(5.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(TvShapes.Track)
+                    .background(TvColors.Track),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth((state.updateProgress / 100f).coerceIn(0.02f, 1f))
+                        .clip(TvShapes.Track)
+                        .background(TvColors.Accent),
+                )
+            }
+        } else if (!state.updateError.isNullOrEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = state.updateError,
+                color = TvColors.Error,
+                fontSize = 11.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            CompactPill(
+                text = if (state.downloadingUpdate) "下载中…" else "更新",
+                focusRequester = updateReq,
+                primary = true,
+                onClick = actions::startUpdateDownload,
+            )
+            CompactPill(
+                text = "忽略",
+                focusRequester = ignoreReq,
+                onClick = actions::ignoreUpdateOnce,
+            )
+            CompactPill(
+                text = "本次版本不更新",
+                focusRequester = skipReq,
+                onClick = actions::skipUpdateVersion,
+            )
+            CompactPill(
+                text = "永久不更新",
+                focusRequester = disableReq,
+                onClick = actions::disableUpdateForever,
             )
         }
     }

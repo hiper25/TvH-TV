@@ -279,6 +279,17 @@ fun TvGlyph(
                 path2.moveTo(d1.x, d1.y); path2.lineTo(d2.x, d2.y); path2.lineTo(d3.x, d3.y)
                 drawPath(path2, tint, style = stroke)
             }
+            "update" -> {
+                drawLine(tint, pt(12f, 4f), pt(12f, 15f), stroke.width, StrokeCap.Round)
+                path1.reset()
+                val a1 = pt(8f, 11.2f); val a2 = pt(12f, 15.2f); val a3 = pt(16f, 11.2f)
+                path1.moveTo(a1.x, a1.y); path1.lineTo(a2.x, a2.y); path1.lineTo(a3.x, a3.y)
+                drawPath(path1, tint, style = stroke)
+                path2.reset()
+                val t1 = pt(5f, 16.5f); val t2 = pt(5f, 19.5f); val t3 = pt(19f, 19.5f); val t4 = pt(19f, 16.5f)
+                path2.moveTo(t1.x, t1.y); path2.lineTo(t2.x, t2.y); path2.lineTo(t3.x, t3.y); path2.lineTo(t4.x, t4.y)
+                drawPath(path2, tint, style = stroke)
+            }
             "sync" -> {
                 drawArc(
                     color = tint,

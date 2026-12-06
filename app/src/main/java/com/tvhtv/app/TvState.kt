@@ -11,6 +11,7 @@ enum class OsdMode {
     EPG,
     RECORDINGS,
     MENU,
+    UPDATE,
     CONNECT,
 }
 
@@ -86,6 +87,15 @@ data class TvUiState(
     val statusRetry: Boolean = false,
     val badgeText: String? = null,
     val programAlert: ProgramAlert? = null,
+    val appVersion: String = "1.0.0",
+    val availableUpdate: ReleaseInfo? = null,
+    val showUpdateToast: Boolean = false,
+    val checkingUpdate: Boolean = false,
+    val downloadingUpdate: Boolean = false,
+    val updateProgress: Int = 0,
+    val updateError: String? = null,
+    val updateAutoCheckDisabled: Boolean = false,
+    val skippedUpdateVersion: String = "",
     val clockEpochSec: Long = System.currentTimeMillis() / 1000L,
 ) {
     companion object {
@@ -203,5 +213,11 @@ interface TvActions {
         xmltvUrl: String,
     )
     fun cancelConnection()
+    fun checkForUpdate(manual: Boolean)
+    fun openUpdateDialog()
+    fun startUpdateDownload()
+    fun ignoreUpdateOnce()
+    fun skipUpdateVersion()
+    fun disableUpdateForever()
     fun showNotice(message: String)
 }

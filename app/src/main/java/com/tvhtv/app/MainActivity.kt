@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity(), TvActions {
     private var server: Tvheadend? = null
     private var lanConfigServer: LanConfigServer? = null
     private var previousChannel: Tvheadend.Channel? = null
+    private var pendingUpdateApk: java.io.File? = null
     private var guideUntilSec: Long = 0L
     private var digits: String = ""
     private var lastBackMs: Long = 0L
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity(), TvActions {
     private var playbackRequest: Int = 0
     private var guideRequest: Int = 0
     private var dvrRequest: Int = 0
+    private var updateRequest: Int = 0
     private var resumed: Boolean = false
 
     private var uiState by mutableStateOf(TvUiState())
@@ -111,6 +113,16 @@ class MainActivity : ComponentActivity(), TvActions {
     private val hideProgramAlertTask = Runnable {
         if (uiState.programAlert != null) {
             uiState = uiState.copy(programAlert = null)
+        }
+    }
+    private val hideUpdateToastTask = Runnable {
+        if (uiState.showUpdateToast) {
+            uiState = uiState.copy(showUpdateToast = false)
+        }
+    }
+    private val startupUpdateCheckTask = Runnable {
+        if (!uiState.updateAutoCheckDisabled) {
+            checkForUpdate(manual = false)
         }
     }
     private val bufferingWatchdogTask = Runnable {
@@ -229,6 +241,9 @@ class MainActivity : ComponentActivity(), TvActions {
         interlacedChannelKeys.clear()
         interlacedChannelKeys.addAll(prefs.getStringSet("interlaced_channels", emptySet()).orEmpty())
         val savedFavs = prefs.getStringSet("favorites", emptySet()).orEmpty().toSet()
+        val appVersion = AppUpdater.currentVersionName(this)
+        val savedUpdateAutoDisabled = prefs.getBoolean("update_auto_disabled", false)
+        val savedSkippedUpdate = prefs.getString("update_skipped_version", "").orEmpty()
         val nowSec = epochSec()
         val savedReminders = prefs.getStringSet("reminders", emptySet()).orEmpty()
             .filter { key ->
@@ -255,6 +270,9 @@ class MainActivity : ComponentActivity(), TvActions {
             backRecallEnabled = savedBackRecall,
             favorites = savedFavs,
             reminders = savedReminders,
+            appVersion = appVersion,
+            updateAutoCheckDisabled = savedUpdateAutoDisabled,
+            skippedUpdateVersion = savedSkippedUpdate,
             clockEpochSec = nowSec,
         )
 
@@ -297,6 +315,10 @@ class MainActivity : ComponentActivity(), TvActions {
         } else {
             startLanConfigServer()
         }
+
+        if (!savedUpdateAutoDisabled) {
+            uiHandler.postDelayed(startupUpdateCheckTask, 5_000L)
+        }
     }
 
     override fun onResume() {
@@ -306,6 +328,13 @@ class MainActivity : ComponentActivity(), TvActions {
         if (uiState.osd == OsdMode.CONNECT) startLanConfigServer()
         if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && player == null) {
             startStream()
+        }
+        val pendingApk = pendingUpdateApk
+        if (pendingApk != null && pendingApk.exists()) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                pendingUpdateApk = null
+                runCatching { AppUpdater.installApk(this, pendingApk) }
+            }
         }
         uiHandler.removeCallbacks(tickerTask)
         uiHandler.post(tickerTask)
@@ -844,6 +873,150 @@ class MainActivity : ComponentActivity(), TvActions {
     override fun cancelConnection() {
         if (uiState.connected) setOsd(OsdMode.NONE)
         else finish()
+    }
+
+    override fun checkForUpdate(manual: Boolean) {
+        if (manual && uiState.availableUpdate != null) {
+            openUpdateDialog()
+            return
+        }
+        if (uiState.checkingUpdate) return
+        val req = ++updateRequest
+        val currentVer = uiState.appVersion
+        uiState = uiState.copy(checkingUpdate = true, updateError = null)
+        if (manual) showNotice("正在检查更新…")
+        worker.execute {
+            try {
+                val release = AppUpdater.checkLatest(currentVer)
+                uiHandler.post {
+                    if (req != updateRequest || isDestroyed) return@post
+                    if (release == null) {
+                        uiState = uiState.copy(checkingUpdate = false, availableUpdate = null)
+                        if (manual) showNotice("当前已是最新版本 v$currentVer")
+                        return@post
+                    }
+                    val shouldAutoNotify = !uiState.updateAutoCheckDisabled
+                        && release.versionName != uiState.skippedUpdateVersion
+                    uiState = uiState.copy(
+                        checkingUpdate = false,
+                        availableUpdate = release,
+                        showUpdateToast = if (manual) false else shouldAutoNotify,
+                        updateError = null,
+                    )
+                    if (manual) {
+                        setOsd(OsdMode.UPDATE)
+                    } else if (shouldAutoNotify) {
+                        uiHandler.removeCallbacks(hideUpdateToastTask)
+                        uiHandler.postDelayed(hideUpdateToastTask, UPDATE_TOAST_TIMEOUT_MS)
+                    }
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    if (req != updateRequest || isDestroyed) return@post
+                    uiState = uiState.copy(checkingUpdate = false)
+                    if (manual) showNotice(e.message ?: "检查更新失败")
+                }
+            }
+        }
+    }
+
+    override fun openUpdateDialog() {
+        uiHandler.removeCallbacks(hideUpdateToastTask)
+        uiState = uiState.copy(showUpdateToast = false, updateError = null)
+        if (uiState.availableUpdate != null) {
+            setOsd(OsdMode.UPDATE)
+        } else {
+            checkForUpdate(manual = true)
+        }
+    }
+
+    override fun startUpdateDownload() {
+        val release = uiState.availableUpdate ?: return
+        if (uiState.downloadingUpdate) return
+        // Re-enable auto checks if user manually decides to update
+        if (uiState.updateAutoCheckDisabled) {
+            prefs.edit().putBoolean("update_auto_disabled", false).apply()
+        }
+        val cached = pendingUpdateApk
+        if (cached != null && cached.exists()) {
+            val started = runCatching { AppUpdater.installApk(this, cached) }.getOrDefault(false)
+            if (!started) {
+                showNotice("请先允许 TvH-TV 安装未知应用，授权后返回将自动继续安装")
+            }
+            return
+        }
+        uiState = uiState.copy(
+            downloadingUpdate = true,
+            updateProgress = 0,
+            updateError = null,
+            updateAutoCheckDisabled = false,
+        )
+        worker.execute {
+            try {
+                val apkFile = AppUpdater.downloadApk(this, release.apkUrl) { pct ->
+                    uiHandler.post {
+                        if (!isDestroyed && uiState.downloadingUpdate) {
+                            uiState = uiState.copy(updateProgress = pct)
+                        }
+                    }
+                }
+                uiHandler.post {
+                    if (isDestroyed) return@post
+                    uiState = uiState.copy(downloadingUpdate = false, updateProgress = 100)
+                    pendingUpdateApk = apkFile
+                    val started = runCatching { AppUpdater.installApk(this, apkFile) }.getOrElse { ex ->
+                        uiState = uiState.copy(updateError = ex.message ?: "拉起系统安装器失败")
+                        return@post
+                    }
+                    if (started) {
+                        pendingUpdateApk = null
+                        setOsd(OsdMode.NONE)
+                    } else {
+                        showNotice("请在系统设置中允许 TvH-TV 安装应用，返回后自动安装")
+                    }
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    if (!isDestroyed) {
+                        uiState = uiState.copy(
+                            downloadingUpdate = false,
+                            updateError = e.message ?: "下载安装包失败，请检查网络连接",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun ignoreUpdateOnce() {
+        uiHandler.removeCallbacks(hideUpdateToastTask)
+        uiState = uiState.copy(showUpdateToast = false)
+        if (uiState.osd == OsdMode.UPDATE) setOsd(OsdMode.NONE)
+    }
+
+    override fun skipUpdateVersion() {
+        val ver = uiState.availableUpdate?.versionName.orEmpty()
+        uiHandler.removeCallbacks(hideUpdateToastTask)
+        if (ver.isNotEmpty()) {
+            prefs.edit().putString("update_skipped_version", ver).apply()
+        }
+        uiState = uiState.copy(
+            skippedUpdateVersion = ver,
+            showUpdateToast = false,
+        )
+        if (uiState.osd == OsdMode.UPDATE) setOsd(OsdMode.NONE)
+        showNotice("已跳过 v$ver，后续新版本再提醒")
+    }
+
+    override fun disableUpdateForever() {
+        uiHandler.removeCallbacks(hideUpdateToastTask)
+        prefs.edit().putBoolean("update_auto_disabled", true).apply()
+        uiState = uiState.copy(
+            updateAutoCheckDisabled = true,
+            showUpdateToast = false,
+        )
+        if (uiState.osd == OsdMode.UPDATE) setOsd(OsdMode.NONE)
+        showNotice("已永久关闭自动更新提醒（仍可在菜单手动检查）")
     }
 
     private fun startLanConfigServer() {
@@ -1592,6 +1765,10 @@ class MainActivity : ComponentActivity(), TvActions {
                 uiHandler.removeCallbacks(hideProgramAlertTask)
                 uiState = st.copy(programAlert = null)
             }
+            st.showUpdateToast -> {
+                uiHandler.removeCallbacks(hideUpdateToastTask)
+                uiState = st.copy(showUpdateToast = false)
+            }
             else -> {
                 val now = System.currentTimeMillis()
                 if (now - lastBackMs < EXIT_CONFIRM_MS) {
@@ -1685,7 +1862,7 @@ class MainActivity : ComponentActivity(), TvActions {
 
         // Direct D-pad behavior when watching live TV or DVR playback (NONE or INFOBAR)
         if (uiState.osd == OsdMode.NONE || uiState.osd == OsdMode.INFOBAR) {
-            // Global OK/Enter quick-jump during 15s reminder popup
+            // Global OK/Enter quick-jump during 15s reminder popup or update toast
             val alert = uiState.programAlert
             if (uiState.osd == OsdMode.NONE
                 && alert != null
@@ -1696,6 +1873,14 @@ class MainActivity : ComponentActivity(), TvActions {
                 uiHandler.removeCallbacks(hideProgramAlertTask)
                 uiState = uiState.copy(programAlert = null)
                 if (target != null) tune(target)
+                return true
+            }
+            if (uiState.osd == OsdMode.NONE
+                && uiState.showUpdateToast
+                && uiState.availableUpdate != null
+                && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER)
+            ) {
+                openUpdateDialog()
                 return true
             }
 
@@ -1821,6 +2006,7 @@ class MainActivity : ComponentActivity(), TvActions {
         private const val INFOBAR_TIMEOUT_MS = 5500L
         private const val PROGRAM_ALERT_TIMEOUT_MS = 8500L
         private const val REMINDER_ALERT_TIMEOUT_MS = 15_000L
+        private const val UPDATE_TOAST_TIMEOUT_MS = 15_000L
         private const val DIGIT_COMMIT_MS = 900L
         private const val EXIT_CONFIRM_MS = 2000L
         private const val BUFFERING_WATCHDOG_MS = 7000L
