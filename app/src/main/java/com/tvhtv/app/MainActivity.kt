@@ -950,7 +950,7 @@ class MainActivity : ComponentActivity(), TvActions {
         val req = ++updateRequest
         val currentVer = uiState.appVersion
         uiState = uiState.copy(checkingUpdate = true, updateError = null)
-        if (manual) showNotice("正在检查更新…")
+        if (manual && uiState.osd != OsdMode.MENU) showNotice("正在检查更新…")
         worker.execute {
             try {
                 val release = AppUpdater.checkLatest(currentVer)

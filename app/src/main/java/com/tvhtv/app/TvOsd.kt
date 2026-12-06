@@ -191,6 +191,8 @@ fun TvOsdOverlay(
         }
 
         // 4b. Centered Software Update Dialog (4 options: 更新 / 忽略 / 本次版本不更新 / 永久不更新)
+        var lastDialogRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+        if (state.availableUpdate != null) lastDialogRelease = state.availableUpdate
         AnimatedVisibility(
             visible = state.osd == OsdMode.UPDATE && state.availableUpdate != null,
             enter = ConnectEnter,
@@ -199,7 +201,7 @@ fun TvOsdOverlay(
                 .align(Alignment.Center)
                 .padding(horizontal = 20.dp, vertical = 16.dp),
         ) {
-            state.availableUpdate?.let {
+            (state.availableUpdate ?: lastDialogRelease)?.let {
                 UpdateDialogOsd(state = state, release = it, actions = actions)
             }
         }
@@ -233,6 +235,8 @@ fun TvOsdOverlay(
         val canShowSpinner = state.streamLoading
             && (state.osd == OsdMode.NONE || state.osd == OsdMode.INFOBAR)
         val loadingLabel = state.streamLoadingText ?: "正在缓冲…"
+        var lastLoadingLabel by remember { mutableStateOf("正在缓冲…") }
+        if (canShowSpinner) lastLoadingLabel = loadingLabel
         val isReconnecting = loadingLabel.contains("重新连接")
         var spinnerVisible by remember { mutableStateOf(false) }
         LaunchedEffect(canShowSpinner, isReconnecting) {
@@ -251,18 +255,24 @@ fun TvOsdOverlay(
             exit = PillExit,
             modifier = Modifier.align(Alignment.Center),
         ) {
-            StreamLoadingOverlay(label = loadingLabel)
+            StreamLoadingOverlay(label = if (canShowSpinner) loadingLabel else lastLoadingLabel)
         }
 
         // Single clean top-right slot: Program-change EPG card, Update toast, or status/badge pill (never overlaps!)
         val showProgramAlert = state.programAlert != null
             && state.osd == OsdMode.NONE
             && state.badgeText.isNullOrEmpty()
+        var lastProgramAlert by remember { mutableStateOf<ProgramAlert?>(null) }
+        if (state.programAlert != null) lastProgramAlert = state.programAlert
+
         val showUpdateCard = !showProgramAlert
             && state.showUpdateToast
             && state.availableUpdate != null
             && state.osd == OsdMode.NONE
             && state.badgeText.isNullOrEmpty()
+        var lastUpdateRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+        if (state.availableUpdate != null) lastUpdateRelease = state.availableUpdate
+
         AnimatedVisibility(
             visible = showProgramAlert,
             enter = BadgeEnter,
@@ -271,7 +281,7 @@ fun TvOsdOverlay(
                 .align(Alignment.TopEnd)
                 .padding(top = 18.dp, end = 22.dp),
         ) {
-            state.programAlert?.let { ProgramAlertCard(alert = it) }
+            (state.programAlert ?: lastProgramAlert)?.let { ProgramAlertCard(alert = it) }
         }
 
         AnimatedVisibility(
@@ -282,7 +292,7 @@ fun TvOsdOverlay(
                 .align(Alignment.TopEnd)
                 .padding(top = 18.dp, end = 22.dp),
         ) {
-            state.availableUpdate?.let {
+            (state.availableUpdate ?: lastUpdateRelease)?.let {
                 UpdateAlertCard(
                     release = it,
                     currentVersion = state.appVersion,
@@ -303,28 +313,38 @@ fun TvOsdOverlay(
                 && state.osd != OsdMode.MENU -> state.statusMessage
             else -> null
         }
+        var lastTopRightText by remember { mutableStateOf("") }
+        var lastTopRightIsBadge by remember { mutableStateOf(true) }
+        if (!topRightText.isNullOrEmpty()) {
+            lastTopRightText = topRightText
+            lastTopRightIsBadge = !state.badgeText.isNullOrEmpty()
+        }
+        val noticeAlignment = if (state.osd == OsdMode.MENU) Alignment.TopCenter else Alignment.TopEnd
         AnimatedVisibility(
             visible = !topRightText.isNullOrEmpty(),
             enter = BadgeEnter,
             exit = BadgeExit,
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 18.dp, end = 22.dp),
+                .align(noticeAlignment)
+                .padding(top = 18.dp, end = if (state.osd == OsdMode.MENU) 0.dp else 22.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(TvShapes.Row)
-                    .background(TvColors.Surface)
-                    .border(0.8.dp, TvColors.Edge, TvShapes.Row)
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
-            ) {
-                Text(
-                    text = topRightText.orEmpty(),
-                    color = if (!state.badgeText.isNullOrEmpty()) TvColors.Text else TvColors.TextSub,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                )
+            val displayText = topRightText ?: lastTopRightText
+            if (displayText.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .clip(TvShapes.Row)
+                        .background(TvColors.Surface)
+                        .border(0.8.dp, TvColors.Edge, TvShapes.Row)
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = displayText,
+                        color = if (lastTopRightIsBadge) TvColors.Text else TvColors.TextSub,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }
