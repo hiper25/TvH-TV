@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -79,11 +80,27 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
+private fun formatReleaseNotesForTv(raw: String): String {
+    if (raw.isBlank()) return "本次版本包含体验优化与问题修复。"
+    val out = StringBuilder(raw.length)
+    for (rawLine in raw.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.startsWith("完整改动对比：") || line.startsWith("**Full Changelog**")) continue
+        val cleaned = line
+            .replace(Regex("^#{1,6}\\s+"), "")
+            .replace(Regex("\\s*\\(`[0-9a-f]{6,10}`\\)\\s*$"), "")
+            .replace("`", "")
+        if (out.isNotEmpty()) out.append('\n')
+        out.append(cleaned)
+    }
+    return out.toString().trim().ifEmpty { "本次版本包含体验优化与问题修复。" }
+}
 private val fmtTime = SimpleDateFormat("HH:mm", Locale.CHINA)
 private val fmtDateShort = SimpleDateFormat("M月d日 E", Locale.CHINA)
 private val fmtDay = SimpleDateFormat("M月d日", Locale.CHINA)
@@ -1674,9 +1691,26 @@ private fun EpgInlineDetail(
     val recordOnlyActive = isRecorded && !isReminded
     val bothActive = isReminded && isRecorded
 
+    val descScroll = rememberScrollState()
+    val descScope = rememberCoroutineScope()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown || descScroll.maxValue <= 0) return@onPreviewKeyEvent false
+                when (ev.nativeKeyEvent.keyCode) {
+                    AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                        descScope.launch { descScroll.animateScrollTo((descScroll.value + 96).coerceAtMost(descScroll.maxValue)) }
+                        true
+                    }
+                    AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                        descScope.launch { descScroll.animateScrollTo((descScroll.value - 96).coerceAtLeast(0)) }
+                        true
+                    }
+                    else -> false
+                }
+            }
             .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -1747,7 +1781,7 @@ private fun EpgInlineDetail(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(descScroll),
         )
         Spacer(Modifier.height(10.dp))
         Row(
@@ -2302,10 +2336,11 @@ private fun UpdateAlertCard(
                 maxLines = 1,
             )
         }
-        if (release.notes.isNotEmpty()) {
+        val previewNotes = remember(release.notes) { formatReleaseNotesForTv(release.notes) }
+        if (previewNotes.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
             Text(
-                text = release.notes,
+                text = previewNotes,
                 color = TvColors.TextSub,
                 fontSize = 11.5.sp,
                 lineHeight = 16.sp,
@@ -2417,8 +2452,13 @@ private fun UpdateDialogOsd(
     val ignoreReq = remember { FocusRequester() }
     val skipReq = remember { FocusRequester() }
     val disableReq = remember { FocusRequester() }
+    val notesScroll = rememberScrollState()
+    val notesScope = rememberCoroutineScope()
+    val formattedNotes = remember(release.notes) { formatReleaseNotesForTv(release.notes) }
+    val canScrollNotes = notesScroll.maxValue > 0
 
     LaunchedEffect(release.tag) {
+        notesScroll.scrollTo(0)
         repeat(6) {
             withFrameNanos { }
             val ok = runCatching {
@@ -2432,11 +2472,29 @@ private fun UpdateDialogOsd(
 
     Column(
         modifier = Modifier
-            .widthIn(min = 420.dp, max = 500.dp)
+            .widthIn(min = 430.dp, max = 520.dp)
             .fillMaxWidth()
             .clip(TvShapes.Panel)
             .background(TvColors.SurfaceSolid)
             .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown || notesScroll.maxValue <= 0) return@onPreviewKeyEvent false
+                when (ev.nativeKeyEvent.keyCode) {
+                    AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                        notesScope.launch {
+                            notesScroll.animateScrollTo((notesScroll.value + 96).coerceAtMost(notesScroll.maxValue))
+                        }
+                        true
+                    }
+                    AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                        notesScope.launch {
+                            notesScroll.animateScrollTo((notesScroll.value - 96).coerceAtLeast(0))
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
             .padding(horizontal = 20.dp, vertical = 16.dp),
     ) {
         Row(
@@ -2456,7 +2514,7 @@ private fun UpdateDialogOsd(
             )
             Spacer(Modifier.width(10.dp))
             Text(
-                text = "当前 v${state.appVersion}",
+                text = if (canScrollNotes) "当前 v${state.appVersion} · ↑↓ 滚动" else "当前 v${state.appVersion}",
                 color = TvColors.TextMuted,
                 fontSize = 11.sp,
                 maxLines = 1,
@@ -2467,16 +2525,48 @@ private fun UpdateDialogOsd(
         Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
         Spacer(Modifier.height(10.dp))
 
-        Text(
-            text = release.notes.ifBlank { "本次版本包含体验优化与问题修复。" },
-            color = TvColors.TextSub,
-            fontSize = 12.5.sp,
-            lineHeight = 18.sp,
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 56.dp, max = 168.dp)
-                .verticalScroll(rememberScrollState()),
-        )
+                .heightIn(min = 64.dp, max = 210.dp),
+        ) {
+            Text(
+                text = formattedNotes,
+                color = TvColors.TextSub,
+                fontSize = 12.5.sp,
+                lineHeight = 19.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = if (canScrollNotes) 10.dp else 0.dp)
+                    .verticalScroll(notesScroll),
+            )
+            if (canScrollNotes) {
+                val frac = (notesScroll.value.toFloat() / notesScroll.maxValue.toFloat()).coerceIn(0f, 1f)
+                Canvas(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(3.dp)
+                        .height(204.dp)
+                        .padding(vertical = 2.dp),
+                ) {
+                    val trackH = size.height
+                    val thumbH = (trackH * 0.34f).coerceIn(22f, trackH)
+                    val thumbY = (trackH - thumbH) * frac
+                    drawRoundRect(
+                        color = TvColors.Track,
+                        topLeft = Offset.Zero,
+                        size = size,
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.width / 2f),
+                    )
+                    drawRoundRect(
+                        color = TvColors.Accent.copy(alpha = 0.8f),
+                        topLeft = Offset(0f, thumbY),
+                        size = Size(size.width, thumbH),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.width / 2f),
+                    )
+                }
+            }
+        }
 
         if (state.downloadingUpdate) {
             val animatedProgress by animateFloatAsState(

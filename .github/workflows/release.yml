@@ -23,6 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -119,9 +120,7 @@ jobs:
           # 1. Check annotated tag message (if custom notes were provided when creating the tag)
           tag_msg = ""
           try:
-              obj_type = git("cat-file", "-t", tag)
-              if obj_type == "tag":
-                  tag_msg = git("for-each-ref", "--format=%(contents)", f"refs/tags/{tag}")
+              tag_msg = git("tag", "-l", "--format=%(contents)", tag)
           except Exception:
               tag_msg = ""
 

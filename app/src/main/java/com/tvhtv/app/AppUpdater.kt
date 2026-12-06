@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import org.json.JSONObject
@@ -14,9 +15,13 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.util.Locale
+import javax.net.ssl.SSLException
 
 @Immutable
 data class ReleaseInfo(
@@ -74,16 +79,35 @@ object AppUpdater {
      * Automatically falls back to a China-accessible proxy if direct api.github.com fails.
      * Returns null when already up to date or when no release has been published yet (HTTP 404).
      */
+    fun friendlyErrorMessage(e: Throwable?): String = when (e) {
+        is SocketTimeoutException -> "连接超时，请检查网络后重试"
+        is UnknownHostException -> "无法解析更新服务器域名，请检查网络连接"
+        is ConnectException -> "无法连接到更新服务器，请检查网络连接"
+        is SSLException -> "安全连接建立失败，请检查系统时间或网络环境"
+        else -> {
+            val msg = e?.message.orEmpty()
+            when {
+                msg.contains("timed out", ignoreCase = true) || msg.contains("timeout", ignoreCase = true) ->
+                    "连接超时，请检查网络后重试"
+                msg.contains("failed to connect", ignoreCase = true) ->
+                    "无法连接到下载服务器，请检查网络后重试"
+                msg.isNotBlank() && msg.any { it.code > 127 } -> msg
+                else -> "下载更新失败，请检查网络后重试"
+            }
+        }
+    }
+
     fun checkLatest(currentVersion: String): ReleaseInfo? {
         var lastError: Exception? = null
         for (endpoint in RELEASE_API_URLS) {
             try {
                 return checkLatestFromEndpoint(endpoint, currentVersion)
             } catch (e: Exception) {
+                Log.w("TvH-Update", "checkLatest failed on $endpoint: ${e.message}")
                 lastError = e
             }
         }
-        throw lastError ?: IOException("检查更新失败")
+        throw IOException(friendlyErrorMessage(lastError))
     }
 
     private fun checkLatestFromEndpoint(endpoint: String, currentVersion: String): ReleaseInfo? {
@@ -201,11 +225,12 @@ object AppUpdater {
                 )
                 return targetFile
             } catch (e: Exception) {
+                Log.w("TvH-Update", "download failed via $label: ${e.message}")
                 lastError = e
                 if (partFile.exists()) partFile.delete()
             }
         }
-        throw IOException(lastError?.message ?: "所有下载节点均连接失败，请检查网络后重试")
+        throw IOException("所有节点均下载失败：${friendlyErrorMessage(lastError)}")
     }
 
     private fun downloadFromSingleSource(
