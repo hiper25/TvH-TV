@@ -6,11 +6,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
@@ -94,6 +96,10 @@ class MainActivity : ComponentActivity(), TvActions {
     private var config: Tvheadend.Config? = null
     private var server: Tvheadend? = null
     private var lanConfigServer: LanConfigServer? = null
+    private var webRemoteServer: WebRemoteServer? = null
+    private var legacyMuted: Boolean = false
+    private val uploadedM3uFile: java.io.File
+        get() = java.io.File(filesDir, "uploaded_playlist.m3u")
     private var previousChannel: Tvheadend.Channel? = null
     private var pendingUpdateApk: java.io.File? = null
     private var guideUntilSec: Long = 0L
@@ -275,6 +281,13 @@ class MainActivity : ComponentActivity(), TvActions {
         val savedReminderLead = prefs.getInt("reminder_lead_min", 1)
             .let { if (it in TvUiState.REMINDER_LEAD_OPTIONS) it else 1 }
         val savedShowLogos = prefs.getBoolean("show_logos", true)
+        val savedWebRemoteEnabled = prefs.getBoolean("web_remote_enabled", true)
+        val hasUploadedM3u = uploadedM3uFile.exists() && uploadedM3uFile.length() > 0L
+        val savedUploadedM3uName = if (hasUploadedM3u) {
+            prefs.getString("uploaded_m3u_name", "").orEmpty().ifEmpty { "playlist.m3u" }
+        } else {
+            ""
+        }
         subtitlesEnabled = prefs.getBoolean("subtitles_enabled", true)
         interlacedChannelKeys.clear()
         interlacedChannelKeys.addAll(prefs.getStringSet("interlaced_channels", emptySet()).orEmpty())
@@ -290,7 +303,7 @@ class MainActivity : ComponentActivity(), TvActions {
             }
             .toSet()
 
-        val hasAnySource = savedAddress.isNotEmpty() || savedM3uUrl.isNotEmpty()
+        val hasAnySource = savedAddress.isNotEmpty() || savedM3uUrl.isNotEmpty() || hasUploadedM3u
         uiState = TvUiState(
             osd = if (hasAnySource) OsdMode.NONE else OsdMode.CONNECT,
             savedAddress = savedAddress,
@@ -299,6 +312,8 @@ class MainActivity : ComponentActivity(), TvActions {
             savedProfile = savedProfile,
             savedM3uUrl = savedM3uUrl,
             savedXmltvUrl = savedXmltvUrl,
+            uploadedM3uName = savedUploadedM3uName,
+            webRemoteEnabled = savedWebRemoteEnabled,
             ratioIndex = 0,
             deinterlaceMode = savedDeinterlace,
             hdrMode = savedHdrMode,
@@ -347,13 +362,16 @@ class MainActivity : ComponentActivity(), TvActions {
             val candidate = if (savedAddress.isNotEmpty()) {
                 runCatching { Tvheadend.Config(savedAddress, savedUser, savedPassword, savedProfile) }.getOrNull()
             } else null
-            if (candidate != null || savedM3uUrl.isNotEmpty()) {
+            if (candidate != null || savedM3uUrl.isNotEmpty() || hasUploadedM3u) {
                 connect(candidate, savedM3uUrl, savedXmltvUrl)
             } else {
                 setOsd(OsdMode.CONNECT)
             }
         } else {
             startLanConfigServer()
+        }
+        if (savedWebRemoteEnabled) {
+            startWebRemoteServer()
         }
 
         if (!savedUpdateAutoDisabled) {
@@ -375,6 +393,7 @@ class MainActivity : ComponentActivity(), TvActions {
         resumed = true
         window.decorView.post { hideSystemBars() }
         if (uiState.osd == OsdMode.CONNECT) startLanConfigServer()
+        if (uiState.webRemoteEnabled) startWebRemoteServer()
         if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null)) {
             val exo = player
             val needsRestart = exo == null
@@ -414,6 +433,7 @@ class MainActivity : ComponentActivity(), TvActions {
         uiHandler.removeCallbacks(screenWakeRefreshTask)
         uiHandler.removeCallbacks(streamRetryTask)
         stopLanConfigServer()
+        stopWebRemoteServer()
         releasePlayer()
     }
 
@@ -423,6 +443,7 @@ class MainActivity : ComponentActivity(), TvActions {
             runCatching { unregisterReceiver(screenWakeReceiver) }
         }
         stopLanConfigServer()
+        stopWebRemoteServer()
         uiHandler.removeCallbacksAndMessages(null)
         worker.shutdownNow()
         super.onDestroy()
@@ -919,11 +940,24 @@ class MainActivity : ComponentActivity(), TvActions {
         showNotice(if (next) "频道台标：已开启" else "频道台标：已关闭")
     }
 
+    override fun toggleWebRemote() {
+        val next = !uiState.webRemoteEnabled
+        prefs.edit().putBoolean("web_remote_enabled", next).apply()
+        uiState = uiState.copy(webRemoteEnabled = next)
+        if (next) {
+            startWebRemoteServer(notifyOnStart = true)
+        } else {
+            stopWebRemoteServer()
+            showNotice("网页遥控已关闭")
+        }
+    }
+
     override fun resyncServer() {
         val cfg = config
         val m3u = uiState.savedM3uUrl
         val xmltv = uiState.savedXmltvUrl
-        if (cfg != null || m3u.isNotEmpty()) {
+        val hasLocal = uploadedM3uFile.exists() && uploadedM3uFile.length() > 0L
+        if (cfg != null || m3u.isNotEmpty() || hasLocal) {
             setOsd(OsdMode.NONE)
             connect(cfg, m3u, xmltv)
         } else {
@@ -950,8 +984,9 @@ class MainActivity : ComponentActivity(), TvActions {
         val trimmedAddr = address.trim()
         val trimmedM3u = m3uUrl.trim()
         val trimmedXmltv = xmltvUrl.trim()
-        if (trimmedAddr.isEmpty() && trimmedM3u.isEmpty()) {
-            uiState = uiState.copy(connectError = "请至少填写 Tvheadend 地址或外部 M3U 地址")
+        val hasLocalM3u = uploadedM3uFile.exists() && uploadedM3uFile.length() > 0L
+        if (trimmedAddr.isEmpty() && trimmedM3u.isEmpty() && !hasLocalM3u) {
+            uiState = uiState.copy(connectError = "请填写 Tvheadend / M3U 地址，或在网页端上传本地 M3U 文件")
             return
         }
         try {
@@ -1146,6 +1181,8 @@ class MainActivity : ComponentActivity(), TvActions {
                         profile = st.savedProfile,
                         m3uUrl = st.savedM3uUrl,
                         xmltvUrl = st.savedXmltvUrl,
+                        uploadedM3uName = st.uploadedM3uName,
+                        webRemoteUrl = if (st.webRemoteEnabled) st.webRemoteUrl else null,
                     )
                 },
                 onApplyConfig = { snap ->
@@ -1162,6 +1199,8 @@ class MainActivity : ComponentActivity(), TvActions {
                         }
                     }
                 },
+                onUploadM3u = ::handleUploadedM3u,
+                onDeleteM3u = ::handleDeleteUploadedM3u,
             )
         }
         val srv = lanConfigServer ?: return
@@ -1179,6 +1218,200 @@ class MainActivity : ComponentActivity(), TvActions {
         lanConfigServer?.stop()
         if (uiState.lanConfigUrl != null) {
             uiState = uiState.copy(lanConfigUrl = null)
+        }
+    }
+
+    private fun startWebRemoteServer(notifyOnStart: Boolean = false) {
+        if (webRemoteServer == null) {
+            webRemoteServer = WebRemoteServer(
+                statusProvider = {
+                    val st = uiState
+                    val ch = st.tuned
+                    val curProg = ch?.let { st.currentProgram(it.id) }
+                    WebRemoteServer.RemoteStatusSnapshot(
+                        channelId = ch?.id.orEmpty(),
+                        channelNumber = ch?.number.orEmpty(),
+                        channelName = ch?.name.orEmpty(),
+                        programTitle = curProg?.title.orEmpty(),
+                        osdName = st.osd.name,
+                        channelCount = st.channels.size,
+                        uploadedM3uName = st.uploadedM3uName,
+                        appVersion = st.appVersion,
+                    )
+                },
+                channelsProvider = {
+                    val st = uiState
+                    val tunedId = st.tuned?.id
+                    st.channels.map { ch ->
+                        WebRemoteServer.RemoteChannelItem(
+                            id = ch.id,
+                            number = ch.number,
+                            name = ch.name,
+                            group = ch.tags.firstOrNull().orEmpty(),
+                            tuned = ch.id == tunedId,
+                        )
+                    }
+                },
+                onKeyCommand = { key ->
+                    uiHandler.post {
+                        if (!isDestroyed) handleWebRemoteKey(key)
+                    }
+                },
+                onTuneChannel = { id ->
+                    val target = uiState.channels.firstOrNull { it.id == id }
+                    if (target != null) {
+                        uiHandler.post {
+                            if (!isDestroyed) {
+                                if (uiState.osd != OsdMode.NONE && uiState.osd != OsdMode.INFOBAR) {
+                                    setOsd(OsdMode.NONE)
+                                }
+                                tune(target)
+                            }
+                        }
+                        true
+                    } else false
+                },
+                onUploadM3u = ::handleUploadedM3u,
+                onDeleteM3u = ::handleDeleteUploadedM3u,
+            )
+        }
+        val srv = webRemoteServer ?: return
+        worker.execute {
+            val url = srv.start()
+            uiHandler.post {
+                if (!isDestroyed && uiState.webRemoteEnabled) {
+                    uiState = uiState.copy(webRemoteUrl = url)
+                    if (notifyOnStart) {
+                        showNotice(if (url != null) "网页遥控已开启：$url" else "网页遥控已开启（未检测到局域网 IP）")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopWebRemoteServer() {
+        webRemoteServer?.stop()
+        if (uiState.webRemoteUrl != null) {
+            uiState = uiState.copy(webRemoteUrl = null)
+        }
+    }
+
+    private fun handleUploadedM3u(filename: String, bytes: ByteArray): M3uUploadResult {
+        if (bytes.isEmpty()) return M3uUploadResult(ok = false, error = "文件内容为空")
+        if (bytes.size > WebRemoteServer.MAX_M3U_UPLOAD_BYTES) {
+            return M3uUploadResult(ok = false, error = "文件过大（上限 12 MB）")
+        }
+        val parsed = try {
+            ExternalSources.parseM3uBytes(bytes, startNumber = 1, defaultGroup = "本地 M3U")
+        } catch (e: Exception) {
+            return M3uUploadResult(ok = false, error = "解析 M3U 失败：${e.message ?: "格式错误"}")
+        }
+        if (parsed.isEmpty()) {
+            return M3uUploadResult(ok = false, error = "未在文件中找到有效的 http/https/rtsp 直播源")
+        }
+        val safeName = WebRemoteServer.sanitizeFilename(filename)
+        try {
+            val tmp = java.io.File(filesDir, "uploaded_playlist.m3u.tmp")
+            tmp.outputStream().use { it.write(bytes) }
+            val dst = uploadedM3uFile
+            if (dst.exists()) dst.delete()
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+                tmp.delete()
+            }
+            prefs.edit().putString("uploaded_m3u_name", safeName).apply()
+        } catch (e: Exception) {
+            return M3uUploadResult(ok = false, error = "保存文件失败：${e.message ?: "存储异常"}")
+        }
+        uiHandler.post {
+            if (!isDestroyed) {
+                val st = uiState
+                uiState = st.copy(uploadedM3uName = safeName)
+                val candidate = if (st.savedAddress.isNotEmpty()) {
+                    runCatching { Tvheadend.Config(st.savedAddress, st.savedUser, st.savedPassword, st.savedProfile) }.getOrNull()
+                } else config
+                connect(candidate, st.savedM3uUrl, st.savedXmltvUrl)
+            }
+        }
+        return M3uUploadResult(ok = true, filename = safeName, channelCount = parsed.size)
+    }
+
+    private fun handleDeleteUploadedM3u() {
+        runCatching { uploadedM3uFile.delete() }
+        prefs.edit().remove("uploaded_m3u_name").apply()
+        uiHandler.post {
+            if (isDestroyed) return@post
+            val st = uiState
+            uiState = st.copy(uploadedM3uName = "")
+            val candidate = if (st.savedAddress.isNotEmpty()) {
+                runCatching { Tvheadend.Config(st.savedAddress, st.savedUser, st.savedPassword, st.savedProfile) }.getOrNull()
+            } else config
+            if (candidate != null || st.savedM3uUrl.isNotEmpty()) {
+                connect(candidate, st.savedM3uUrl, st.savedXmltvUrl)
+            } else {
+                releasePlayer()
+                uiState = uiState.copy(
+                    connected = false,
+                    channels = emptyList(),
+                    tuned = null,
+                    guide = emptyMap(),
+                    osd = OsdMode.CONNECT,
+                )
+                startLanConfigServer()
+                showNotice("已清除本地 M3U 文件")
+            }
+        }
+    }
+
+    private fun dispatchSyntheticKey(keyCode: Int) {
+        val now = SystemClock.uptimeMillis()
+        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+    }
+
+    private fun handleWebRemoteKey(key: String) {
+        if (key.length == 1 && key[0] in '0'..'9') {
+            dispatchSyntheticKey(KeyEvent.KEYCODE_0 + (key[0] - '0'))
+            return
+        }
+        when (key) {
+            "UP" -> dispatchSyntheticKey(KeyEvent.KEYCODE_DPAD_UP)
+            "DOWN" -> dispatchSyntheticKey(KeyEvent.KEYCODE_DPAD_DOWN)
+            "LEFT" -> dispatchSyntheticKey(KeyEvent.KEYCODE_DPAD_LEFT)
+            "RIGHT" -> dispatchSyntheticKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+            "OK" -> dispatchSyntheticKey(KeyEvent.KEYCODE_DPAD_CENTER)
+            "BACK" -> handleBack()
+            "MENU" -> setOsd(if (uiState.osd == OsdMode.MENU) OsdMode.NONE else OsdMode.MENU)
+            "EPG" -> if (uiState.osd == OsdMode.EPG) setOsd(OsdMode.NONE) else openEpg(null)
+            "CHANNELS" -> setOsd(if (uiState.osd == OsdMode.CHANNELS) OsdMode.NONE else OsdMode.CHANNELS)
+            "INFO" -> setOsd(if (uiState.osd == OsdMode.INFOBAR) OsdMode.NONE else OsdMode.INFOBAR)
+            "CONFIG" -> setOsd(if (uiState.osd == OsdMode.CONNECT) OsdMode.NONE else OsdMode.CONNECT)
+            "CH_UP" -> stepChannel(1)
+            "CH_DOWN" -> stepChannel(-1)
+            "FAV" -> uiState.tuned?.let { toggleFavorite(it) }
+            "RATIO" -> cycleRatio(1)
+            "AUDIO" -> cycleAudio(1)
+            "SUB" -> cycleSubtitle(1)
+            "REFRESH" -> resyncServer()
+            "VOL_UP" -> runCatching {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+            }
+            "VOL_DOWN" -> runCatching {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            }
+            "MUTE" -> runCatching {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@runCatching
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                } else {
+                    legacyMuted = !legacyMuted
+                    @Suppress("DEPRECATION")
+                    am.setStreamMute(AudioManager.STREAM_MUSIC, legacyMuted)
+                    showNotice(if (legacyMuted) "已静音" else "已取消静音")
+                }
+            }
         }
     }
 
@@ -1213,8 +1446,25 @@ class MainActivity : ComponentActivity(), TvActions {
                         val m3uChans = ExternalSources.fetchM3uChannels(m3uUrl, startNumber = combined.size + 1)
                         combined.addAll(m3uChans)
                     } catch (e: Exception) {
-                        if (source == null) throw e
+                        if (source == null && !uploadedM3uFile.exists()) throw e
                         m3uWarn = "外部 M3U 加载失败：${e.message ?: "网络错误"}"
+                    }
+                }
+                val localM3u = uploadedM3uFile
+                if (localM3u.exists() && localM3u.length() > 0L) {
+                    try {
+                        val existingIds = combined.mapTo(HashSet(combined.size)) { it.id }
+                        val localChans = ExternalSources.parseM3uFile(
+                            localM3u,
+                            startNumber = combined.size + 1,
+                            defaultGroup = "本地 M3U",
+                        )
+                        for (ch in localChans) {
+                            if (existingIds.add(ch.id)) combined.add(ch)
+                        }
+                    } catch (e: Exception) {
+                        if (combined.isEmpty()) throw e
+                        m3uWarn = "本地 M3U 解析失败：${e.message ?: "格式错误"}"
                     }
                 }
                 uiHandler.post {
@@ -1250,12 +1500,13 @@ class MainActivity : ComponentActivity(), TvActions {
 
                     guideUntilSec = 0L
                     failedAudioSigs.clear()
-                    val ratioScope = savedAddr.ifEmpty { m3uUrl }
+                    val ratioScope = savedAddr.ifEmpty { m3uUrl }.ifEmpty { uiState.uploadedM3uName.ifEmpty { "local_m3u" } }
                     val selectedRatio = selected?.let { loadChannelRatio(it.id, ratioScope) } ?: 0
                     playerView?.resizeMode = RESIZE_MODES[selectedRatio]
                     val host = when {
                         savedAddr.isNotEmpty() -> Uri.parse(savedAddr).host.orEmpty()
                         m3uUrl.isNotEmpty() -> Uri.parse(m3uUrl).host.orEmpty().ifEmpty { "外部 M3U" }
+                        uiState.uploadedM3uName.isNotEmpty() -> uiState.uploadedM3uName
                         else -> ""
                     }
                     uiState = uiState.copy(
@@ -1815,12 +2066,12 @@ class MainActivity : ComponentActivity(), TvActions {
 
     private fun channelPrefKey(
         channelId: String,
-        address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl },
+        address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl }.ifEmpty { uiState.uploadedM3uName.ifEmpty { "local_m3u" } },
     ): String = "$address|$channelId"
 
     private fun loadChannelRatio(
         channelId: String,
-        address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl },
+        address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl }.ifEmpty { uiState.uploadedM3uName.ifEmpty { "local_m3u" } },
     ): Int = prefs.getInt("ch_ratio_${channelPrefKey(channelId, address)}", 0).coerceIn(0, RESIZE_MODES.lastIndex)
 
     private fun isAudioFallbackError(error: PlaybackException): Boolean = when (error.errorCode) {

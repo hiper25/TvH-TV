@@ -303,6 +303,13 @@ fun TvGlyph(
                 path1.moveTo(p1.x, p1.y); path1.lineTo(p2.x, p2.y); path1.lineTo(p3.x, p3.y); path1.lineTo(p4.x, p4.y); path1.lineTo(p5.x, p5.y)
                 drawPath(path1, tint, style = stroke)
             }
+            "remote" -> {
+                drawRoundRect(tint, pt(7f, 2.8f), Size(10f * s, 18.4f * s), CornerRadius(3f * s), style = stroke)
+                drawCircle(tint, 1.15f * s, pt(12f, 6.2f), style = Fill)
+                drawCircle(tint, 2.3f * s, pt(12f, 11.5f), style = stroke)
+                drawLine(tint, pt(10f, 16.2f), pt(14f, 16.2f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(10f, 18.6f), pt(14f, 18.6f), stroke.width, StrokeCap.Round)
+            }
             "sync" -> {
                 drawArc(
                     color = tint,

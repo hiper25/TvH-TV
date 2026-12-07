@@ -4,6 +4,9 @@ import android.util.Xml
 import org.xmlpull.v1.XmlPullParser
 import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -61,80 +64,102 @@ object ExternalSources {
         if (url.isEmpty()) return emptyList()
         val conn = openHttp(url)
         try {
-            val stream = maybeGunzip(conn.inputStream)
-            BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
-                val result = ArrayList<Tvheadend.Channel>(128)
-                val seenIds = HashSet<String>()
-                var pendingName = ""
-                var pendingTvgId = ""
-                var pendingNumber = ""
-                var pendingGroup = ""
-                var pendingLogo = ""
-                var autoNum = startNumber
-                var linesRead = 0
+            return parseM3uStream(conn.inputStream, startNumber = startNumber, defaultGroup = "外部 M3U")
+        } finally {
+            conn.disconnect()
+        }
+    }
 
-                while (linesRead < MAX_M3U_LINES) {
-                    val rawLine = reader.readLine() ?: break
-                    linesRead++
-                    val line = rawLine.trim().trimStart('\uFEFF')
-                    if (line.isEmpty()) continue
-                    if (line.startsWith("#EXTINF", ignoreCase = true)) {
-                        pendingTvgId = ""
-                        pendingNumber = ""
-                        pendingGroup = ""
-                        pendingLogo = ""
-                        val comma = line.lastIndexOf(',')
-                        val header = if (comma >= 0) line.substring(0, comma) else line
-                        pendingName = if (comma >= 0) line.substring(comma + 1).trim() else ""
-                        for (m in ATTR_REGEX.findAll(header)) {
-                            val k = m.groupValues[1].lowercase(Locale.ROOT)
-                            val v = m.groupValues[2].trim()
-                            when (k) {
-                                "tvg-id" -> pendingTvgId = v
-                                "tvg-name" -> if (pendingName.isEmpty()) pendingName = v
-                                "tvg-chno", "channel-number" -> pendingNumber = v
-                                "group-title" -> pendingGroup = v
-                                "tvg-logo", "logo" -> {
-                                    val lv = v.lowercase(Locale.ROOT)
-                                    if (lv.startsWith("http://") || lv.startsWith("https://")) {
-                                        pendingLogo = v
-                                    }
+    fun parseM3uFile(file: File, startNumber: Int = 1, defaultGroup: String = "本地 M3U"): List<Tvheadend.Channel> {
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return emptyList()
+        FileInputStream(file).use { fis ->
+            return parseM3uStream(fis, startNumber = startNumber, defaultGroup = defaultGroup)
+        }
+    }
+
+    fun parseM3uBytes(bytes: ByteArray, startNumber: Int = 1, defaultGroup: String = "本地 M3U"): List<Tvheadend.Channel> {
+        if (bytes.isEmpty()) return emptyList()
+        ByteArrayInputStream(bytes).use { bis ->
+            return parseM3uStream(bis, startNumber = startNumber, defaultGroup = defaultGroup)
+        }
+    }
+
+    fun parseM3uStream(
+        rawStream: InputStream,
+        startNumber: Int = 1,
+        defaultGroup: String = "外部 M3U",
+    ): List<Tvheadend.Channel> {
+        val stream = maybeGunzip(rawStream)
+        BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
+            val result = ArrayList<Tvheadend.Channel>(128)
+            val seenIds = HashSet<String>()
+            var pendingName = ""
+            var pendingTvgId = ""
+            var pendingNumber = ""
+            var pendingGroup = ""
+            var pendingLogo = ""
+            var autoNum = startNumber
+            var linesRead = 0
+
+            while (linesRead < MAX_M3U_LINES) {
+                val rawLine = reader.readLine() ?: break
+                linesRead++
+                val line = rawLine.trim().trimStart('\uFEFF')
+                if (line.isEmpty()) continue
+                if (line.startsWith("#EXTINF", ignoreCase = true)) {
+                    pendingTvgId = ""
+                    pendingNumber = ""
+                    pendingGroup = ""
+                    pendingLogo = ""
+                    val comma = line.lastIndexOf(',')
+                    val header = if (comma >= 0) line.substring(0, comma) else line
+                    pendingName = if (comma >= 0) line.substring(comma + 1).trim() else ""
+                    for (m in ATTR_REGEX.findAll(header)) {
+                        val k = m.groupValues[1].lowercase(Locale.ROOT)
+                        val v = m.groupValues[2].trim()
+                        when (k) {
+                            "tvg-id" -> pendingTvgId = v
+                            "tvg-name" -> if (pendingName.isEmpty()) pendingName = v
+                            "tvg-chno", "channel-number" -> pendingNumber = v
+                            "group-title" -> pendingGroup = v
+                            "tvg-logo", "logo" -> {
+                                val lv = v.lowercase(Locale.ROOT)
+                                if (lv.startsWith("http://") || lv.startsWith("https://")) {
+                                    pendingLogo = v
                                 }
                             }
                         }
-                    } else if (!line.startsWith("#")) {
-                        val lower = line.lowercase(Locale.ROOT)
-                        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("rtsp://")) {
-                            val name = pendingName.ifEmpty { "频道 $autoNum" }
-                            val num = pendingNumber.ifEmpty { autoNum.toString() }
-                            autoNum++
-                            val tag = pendingGroup.ifEmpty { "外部 M3U" }
-                            val id = "m3u_" + stableHash("$name|$line")
-                            if (seenIds.add(id)) {
-                                result.add(
-                                    Tvheadend.Channel(
-                                        id,
-                                        num,
-                                        name,
-                                        listOf(tag),
-                                        line,
-                                        pendingTvgId,
-                                        pendingLogo,
-                                    ),
-                                )
-                            }
-                        }
-                        pendingName = ""
-                        pendingTvgId = ""
-                        pendingNumber = ""
-                        pendingGroup = ""
-                        pendingLogo = ""
                     }
+                } else if (!line.startsWith("#")) {
+                    val lower = line.lowercase(Locale.ROOT)
+                    if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("rtsp://")) {
+                        val name = pendingName.ifEmpty { "频道 $autoNum" }
+                        val num = pendingNumber.ifEmpty { autoNum.toString() }
+                        autoNum++
+                        val tag = pendingGroup.ifEmpty { defaultGroup }
+                        val id = "m3u_" + stableHash("$name|$line")
+                        if (seenIds.add(id)) {
+                            result.add(
+                                Tvheadend.Channel(
+                                    id,
+                                    num,
+                                    name,
+                                    listOf(tag),
+                                    line,
+                                    pendingTvgId,
+                                    pendingLogo,
+                                ),
+                            )
+                        }
+                    }
+                    pendingName = ""
+                    pendingTvgId = ""
+                    pendingNumber = ""
+                    pendingGroup = ""
+                    pendingLogo = ""
                 }
-                return result
             }
-        } finally {
-            conn.disconnect()
+            return result
         }
     }
 

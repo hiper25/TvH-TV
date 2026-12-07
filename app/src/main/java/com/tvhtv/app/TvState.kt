@@ -60,7 +60,10 @@ data class TvUiState(
     val savedProfile: String = "pass",
     val savedM3uUrl: String = "",
     val savedXmltvUrl: String = "",
+    val uploadedM3uName: String = "",
     val lanConfigUrl: String? = null,
+    val webRemoteEnabled: Boolean = true,
+    val webRemoteUrl: String? = null,
     val connecting: Boolean = false,
     val connectError: String? = null,
     val channels: List<Tvheadend.Channel> = emptyList(),
@@ -134,7 +137,10 @@ data class TvUiState(
         fun reminderLeadLabel(min: Int): String = if (min <= 0) "准点" else "提前 ${min} 分钟"
     }
 
-    fun favoriteKey(channel: Tvheadend.Channel): String = "${savedAddress.ifEmpty { savedM3uUrl }}|${channel.id}"
+    fun favoriteKey(channel: Tvheadend.Channel): String {
+        val scope = savedAddress.ifEmpty { savedM3uUrl }.ifEmpty { uploadedM3uName.ifEmpty { "local_m3u" } }
+        return "$scope|${channel.id}"
+    }
 
     fun isFavorite(channel: Tvheadend.Channel?): Boolean =
         channel != null && connected && favorites.contains(favoriteKey(channel))
@@ -223,6 +229,7 @@ interface TvActions {
     fun toggleBackRecall()
     fun cycleReminderLead(delta: Int)
     fun toggleShowLogos()
+    fun toggleWebRemote()
     fun resyncServer()
     fun retryPlayback()
     fun exitApp()

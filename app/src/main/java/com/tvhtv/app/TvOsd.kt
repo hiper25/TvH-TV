@@ -2356,6 +2356,15 @@ private fun RightMenuOsd(
                 onClick = actions::toggleShowLogos,
             )
             MenuRow(
+                icon = "remote",
+                label = "网页遥控",
+                value = if (!state.webRemoteEnabled) "关闭" else (state.webRemoteUrl?.removePrefix("http://") ?: "开启"),
+                valueColor = if (state.webRemoteEnabled) TvColors.Accent else TvColors.TextMuted,
+                onLeft = actions::toggleWebRemote,
+                onRight = actions::toggleWebRemote,
+                onClick = actions::toggleWebRemote,
+            )
+            MenuRow(
                 icon = "sync",
                 label = "刷新频道与节目单",
                 onClick = actions::resyncServer,
@@ -3085,7 +3094,7 @@ private fun ConnectCardOsd(
 
             Spacer(Modifier.height(7.dp))
             TvFormField(
-                label = "外部 M3U 地址（可选）",
+                label = "外部 M3U 地址（可选，或扫码/网页上传本地 M3U）",
                 value = m3uUrl,
                 placeholder = "https://example.com/live.m3u",
                 onValueChange = { m3uUrl = it },
@@ -3094,6 +3103,16 @@ private fun ConnectCardOsd(
                 imeAction = ImeAction.Next,
                 onImeAction = { runCatching { xmltvReq.requestFocus() } },
             )
+            if (state.uploadedM3uName.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "已上传本地 M3U：${state.uploadedM3uName}（网页端可替换或清除）",
+                    color = TvColors.Accent,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             Spacer(Modifier.height(7.dp))
             TvFormField(
@@ -3173,7 +3192,7 @@ private fun ConnectCardOsd(
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "同局域网扫码免遥控输入",
+                    text = "扫码配置与上传本地 M3U",
                     color = TvColors.TextMuted,
                     fontSize = 10.sp,
                     maxLines = 1,
