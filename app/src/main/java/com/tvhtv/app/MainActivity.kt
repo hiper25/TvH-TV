@@ -2336,7 +2336,15 @@ class MainActivity : ComponentActivity(), TvActions {
             .setReadTimeoutMs(12_000)
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(stream.headers)
-        val mediaSourceFactory = DefaultMediaSourceFactory(http, BroadcastVideo.createExtractorsFactory())
+        val isHlsUrl = stream.url.lowercase(Locale.ROOT).let {
+            it.contains(".m3u8") || it.contains("format=m3u8") || it.contains("type=m3u8")
+        }
+        val mediaSourceFactory: androidx.media3.exoplayer.source.MediaSource.Factory = if (isHlsUrl) {
+            androidx.media3.exoplayer.hls.HlsMediaSource.Factory(http)
+                .setExtractorFactory(BroadcastVideo.createHlsExtractorFactory())
+        } else {
+            DefaultMediaSourceFactory(http, BroadcastVideo.createExtractorsFactory())
+        }
         val renderersFactory = BroadcastRenderersFactory(
             context = this,
             displayCaps = displayHdrCaps,

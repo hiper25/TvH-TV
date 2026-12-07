@@ -226,12 +226,15 @@ object BroadcastVideo {
         return mi.totalMem in 1L..(1_600L * 1024L * 1024L)
     }
 
-    fun createExtractorsFactory(): DefaultExtractorsFactory {
-        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+    fun createTsPayloadFlags(): Int =
+        DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
             DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
-        return DefaultExtractorsFactory()
-            .setTsExtractorFlags(tsFlags)
-    }
+
+    fun createExtractorsFactory(): androidx.media3.extractor.ExtractorsFactory =
+        BroadcastExtractorsFactory(createTsPayloadFlags())
+
+    fun createHlsExtractorFactory(): androidx.media3.exoplayer.hls.HlsExtractorFactory =
+        BroadcastHlsExtractorFactory(createTsPayloadFlags())
 
     fun createLiveLoadControl(context: Context): LoadControl {
         val lowRam = isLowRamDevice(context)
@@ -318,8 +321,12 @@ object BroadcastVideo {
         }
         val resPart = if (displayRate > 0) "${height}${scan}${displayRate}" else "${height}${scan}"
 
-        val parts = ArrayList<String>(4)
+        val parts = ArrayList<String>(5)
         parts.add(resPart)
+        val avsTag = AvsTsSupport.shortCodecTag(format)
+        if (avsTag.isNotEmpty()) {
+            parts.add(avsTag)
+        }
         if (videoSoftwareActive) {
             parts.add("软解")
             if (gpuDeinterlaceActive) parts.add("GPU反交错")
@@ -391,6 +398,9 @@ object BroadcastVideo {
                     val detected = csd.firstNotNullOfOrNull { parseMpeg2ProgressiveFlag(it) }
                     detected == false
                 }
+                AvsTsSupport.MIME_VIDEO_AVS,
+                AvsTsSupport.MIME_VIDEO_AVS2,
+                AvsTsSupport.MIME_VIDEO_AVS3 -> csd.any { AvsTsSupport.isInterlacedSequenceHeader(mime, it) }
                 else -> false
             }
         }.getOrDefault(false)
