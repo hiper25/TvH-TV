@@ -2846,6 +2846,7 @@ class MainActivity : ComponentActivity(), TvActions {
         mime.contains("mpeg") -> "MP2"
         mime.contains("opus") -> "OPUS"
         mime.contains("dts") -> "DTS"
+        mime.contains("dra") -> "DRA"
         mime.contains("flac") -> "FLAC"
         else -> ""
     }

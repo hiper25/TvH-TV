@@ -39,11 +39,18 @@ object AvsTsSupport {
     const val MIME_VIDEO_AVS = "video/avs"
     const val MIME_VIDEO_AVS2 = "video/avs2"
     const val MIME_VIDEO_AVS3 = "video/avs3"
+    const val MIME_AUDIO_DRA = "audio/dra"
+    const val MIME_AUDIO_VND_DRA = "audio/vnd.dra"
 
     // Standard Chinese GB/T 20090.2 (AVS/AVS+), GB/T 33475.2 (AVS2), T/AI 109.2 (AVS3) TS stream types
     const val TS_STREAM_TYPE_AVS = 0x42
     const val TS_STREAM_TYPE_AVS2 = 0xD2
     const val TS_STREAM_TYPE_AVS3 = 0xD4
+    // Some OTT/IPTV muxers use private stream_type 0xDA directly for DRA; standard broadcast uses
+    // stream_type 0x06 + registration_descriptor "DRA1" (0x05) or DRA audio descriptor (0xA0).
+    const val TS_STREAM_TYPE_DRA = 0xDA
+    private const val DESCRIPTOR_TAG_REGISTRATION = 0x05
+    private const val DESCRIPTOR_TAG_DRA_AUDIO = 0xA0
 
     private val FRAME_RATES = floatArrayOf(
         0f,
@@ -59,6 +66,43 @@ object AvsTsSupport {
 
     fun isAvsMime(mime: String?): Boolean =
         mime == MIME_VIDEO_AVS || mime == MIME_VIDEO_AVS2 || mime == MIME_VIDEO_AVS3
+
+    fun isDraMime(mime: String?): Boolean =
+        mime == MIME_AUDIO_DRA || mime == MIME_AUDIO_VND_DRA
+
+    /**
+     * Detects Chinese DRA (GB/T 22726 / GY/T 220.1) audio elementary streams from MPEG-TS PMT info.
+     * Note: Media3 TsExtractor.PmtReader overwrites stream_type=0x06 with esInfo.streamType (-1)
+     * when the registration descriptor isn't built-in, while preserving all raw PMT descriptors in
+     * [TsPayloadReader.EsInfo.descriptorBytes].
+     */
+    fun isDraEsInfo(streamType: Int, esInfo: TsPayloadReader.EsInfo): Boolean {
+        if (streamType == TS_STREAM_TYPE_DRA) return true
+        val bytes = esInfo.descriptorBytes ?: return false
+        if (bytes.size < 2) return false
+        val isPrivateOrUnmapped = streamType == -1 || streamType == 0x06
+        var pos = 0
+        while (pos + 2 <= bytes.size) {
+            val tag = bytes[pos].toInt() and 0xFF
+            val len = bytes[pos + 1].toInt() and 0xFF
+            val valStart = pos + 2
+            val valEnd = valStart + len
+            if (valEnd > bytes.size) break
+            if (tag == DESCRIPTOR_TAG_REGISTRATION && len >= 4
+                && bytes[valStart] == 'D'.code.toByte()
+                && bytes[valStart + 1] == 'R'.code.toByte()
+                && bytes[valStart + 2] == 'A'.code.toByte()
+                && bytes[valStart + 3] == '1'.code.toByte()
+            ) {
+                return true
+            }
+            if (isPrivateOrUnmapped && tag == DESCRIPTOR_TAG_DRA_AUDIO && len >= 1) {
+                return true
+            }
+            pos = valEnd
+        }
+        return false
+    }
 
     fun shortCodecTag(format: Format?): String {
         val mime = format?.sampleMimeType ?: return ""
@@ -199,13 +243,15 @@ class AvsTsPayloadReaderFactory(
     override fun createPayloadReader(
         streamType: Int,
         esInfo: TsPayloadReader.EsInfo,
-    ): TsPayloadReader? = when (streamType) {
-        AvsTsSupport.TS_STREAM_TYPE_AVS ->
+    ): TsPayloadReader? = when {
+        streamType == AvsTsSupport.TS_STREAM_TYPE_AVS ->
             PesReader(AvsVideoReader(AvsTsSupport.MIME_VIDEO_AVS))
-        AvsTsSupport.TS_STREAM_TYPE_AVS2 ->
+        streamType == AvsTsSupport.TS_STREAM_TYPE_AVS2 ->
             PesReader(AvsVideoReader(AvsTsSupport.MIME_VIDEO_AVS2))
-        AvsTsSupport.TS_STREAM_TYPE_AVS3 ->
+        streamType == AvsTsSupport.TS_STREAM_TYPE_AVS3 ->
             PesReader(AvsVideoReader(AvsTsSupport.MIME_VIDEO_AVS3))
+        AvsTsSupport.isDraEsInfo(streamType, esInfo) ->
+            PesReader(DraAudioReader(esInfo.language, esInfo.getRoleFlags()))
         else -> delegate.createPayloadReader(streamType, esInfo)
     }
 }
@@ -422,6 +468,187 @@ class AvsVideoReader(
         private const val START_SEQUENCE = 0xB0
         private const val START_I_PICTURE = 0xB3
         private const val START_PB_PICTURE = 0xB6
+    }
+}
+
+/**
+ * Elementary stream reader for Chinese DRA (GB/T 22726) audio inside MPEG-TS PES packets.
+ * Synchronizes on 0x7FFF, parses the 6-byte DRA frame header to determine exact frame byte length,
+ * sample rate, and channel count, and emits cleanly framed audio/dra samples with PTS.
+ */
+@UnstableApi
+class DraAudioReader(
+    private val language: String?,
+    private val roleFlags: Int,
+) : ElementaryStreamReader {
+
+    private var formatId: String? = null
+    private lateinit var output: TrackOutput
+
+    private val headerScratchBytes = ByteArray(HEADER_SIZE)
+    private val headerScratch = ParsableByteArray(headerScratchBytes)
+    private val parsedHeader = DraDecoder.FrameHeader()
+
+    private var state = STATE_FINDING_SYNC
+    private var bytesRead = 0
+    private var lastByteWas7F = false
+    private var frameSize = 0
+    private var sampleDurationUs = 0L
+    private var timeUs = C.TIME_UNSET
+
+    private var currentSampleRate = Format.NO_VALUE
+    private var currentChannelCount = Format.NO_VALUE
+
+    override fun seek() {
+        state = STATE_FINDING_SYNC
+        bytesRead = 0
+        lastByteWas7F = false
+        frameSize = 0
+        timeUs = C.TIME_UNSET
+    }
+
+    override fun createTracks(
+        extractorOutput: ExtractorOutput,
+        idGenerator: TsPayloadReader.TrackIdGenerator,
+    ) {
+        idGenerator.generateNewId()
+        formatId = idGenerator.formatId
+        output = extractorOutput.track(idGenerator.trackId, C.TRACK_TYPE_AUDIO)
+    }
+
+    override fun packetStarted(pesTimeUs: Long, flags: Int) {
+        if (pesTimeUs != C.TIME_UNSET) {
+            timeUs = pesTimeUs
+        }
+    }
+
+    override fun consume(data: ParsableByteArray) {
+        while (data.bytesLeft() > 0) {
+            when (state) {
+                STATE_FINDING_SYNC -> {
+                    if (skipToNextSync(data)) {
+                        state = STATE_READING_HEADER
+                        headerScratchBytes[0] = 0x7F
+                        headerScratchBytes[1] = 0xFF.toByte()
+                        bytesRead = 2
+                    }
+                }
+                STATE_READING_HEADER -> {
+                    if (continueRead(data, headerScratchBytes, HEADER_SIZE)) {
+                        if (parseAndEmitHeader()) {
+                            headerScratch.position = 0
+                            output.sampleData(headerScratch, HEADER_SIZE)
+                            state = STATE_READING_SAMPLE
+                        } else {
+                            // False 0x7FFF sync: rescan remaining bytes [1..5] in headerScratchBytes
+                            resyncInsideHeaderScratch()
+                        }
+                    }
+                }
+                STATE_READING_SAMPLE -> {
+                    val bytesToRead = minOf(data.bytesLeft(), frameSize - bytesRead)
+                    output.sampleData(data, bytesToRead)
+                    bytesRead += bytesToRead
+                    if (bytesRead == frameSize) {
+                        if (timeUs != C.TIME_UNSET) {
+                            output.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, frameSize, 0, null)
+                            timeUs += sampleDurationUs
+                        }
+                        state = STATE_FINDING_SYNC
+                        bytesRead = 0
+                    }
+                }
+            }
+        }
+    }
+
+    override fun packetFinished(isEndOfInput: Boolean) {
+        // DRA frames are complete fixed-length units determined by header.numWord * 4
+    }
+
+    private fun skipToNextSync(pesBuffer: ParsableByteArray): Boolean {
+        while (pesBuffer.bytesLeft() > 0) {
+            if (!lastByteWas7F) {
+                lastByteWas7F = pesBuffer.readUnsignedByte() == 0x7F
+                continue
+            }
+            val secondByte = pesBuffer.readUnsignedByte()
+            if (secondByte == 0xFF) {
+                lastByteWas7F = false
+                return true
+            }
+            lastByteWas7F = secondByte == 0x7F
+        }
+        return false
+    }
+
+    private fun continueRead(source: ParsableByteArray, target: ByteArray, targetLength: Int): Boolean {
+        val bytesToRead = minOf(source.bytesLeft(), targetLength - bytesRead)
+        source.readBytes(target, bytesRead, bytesToRead)
+        bytesRead += bytesToRead
+        return bytesRead == targetLength
+    }
+
+    private fun parseAndEmitHeader(): Boolean {
+        if (!DraDecoder.parseHeader(headerScratchBytes, 0, HEADER_SIZE, parsedHeader)) {
+            return false
+        }
+        val fsz = parsedHeader.frameSizeBytes
+        if (fsz < HEADER_SIZE || fsz > MAX_FRAME_SIZE) {
+            return false
+        }
+        val sr = parsedHeader.sampleRate
+        val ch = parsedHeader.channelCount
+        if (sr <= 0 || ch !in 1..DraDecoder.MAX_CHANNELS) {
+            return false
+        }
+        frameSize = fsz
+        sampleDurationUs = (DraDecoder.SAMPLES_PER_FRAME.toLong() * C.MICROS_PER_SECOND) / sr
+        if (sr != currentSampleRate || ch != currentChannelCount) {
+            currentSampleRate = sr
+            currentChannelCount = ch
+            val fmt = Format.Builder()
+                .setId(formatId)
+                .setContainerMimeType(MimeTypes.VIDEO_MP2T)
+                .setSampleMimeType(AvsTsSupport.MIME_AUDIO_DRA)
+                .setCodecs("dra1")
+                .setChannelCount(ch)
+                .setSampleRate(sr)
+                .setLanguage(language)
+                .setRoleFlags(roleFlags)
+                .build()
+            output.format(fmt)
+            Log.i(
+                "TvH-Diag",
+                "DRA TS track ready: mime=${AvsTsSupport.MIME_AUDIO_DRA} sr=$sr ch=$ch frameSize=${fsz}B lang=$language",
+            )
+        }
+        return true
+    }
+
+    private fun resyncInsideHeaderScratch() {
+        for (i in 1 until HEADER_SIZE - 1) {
+            if ((headerScratchBytes[i].toInt() and 0xFF) == 0x7F
+                && (headerScratchBytes[i + 1].toInt() and 0xFF) == 0xFF
+            ) {
+                val remaining = HEADER_SIZE - i
+                System.arraycopy(headerScratchBytes, i, headerScratchBytes, 0, remaining)
+                bytesRead = remaining
+                state = STATE_READING_HEADER
+                return
+            }
+        }
+        lastByteWas7F = (headerScratchBytes[HEADER_SIZE - 1].toInt() and 0xFF) == 0x7F
+        bytesRead = 0
+        state = STATE_FINDING_SYNC
+    }
+
+    companion object {
+        private const val STATE_FINDING_SYNC = 0
+        private const val STATE_READING_HEADER = 1
+        private const val STATE_READING_SAMPLE = 2
+        private const val HEADER_SIZE = 6
+        private const val MAX_FRAME_SIZE = 32768
     }
 }
 

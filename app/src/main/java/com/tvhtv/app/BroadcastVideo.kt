@@ -32,6 +32,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererCapabilities
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -84,11 +86,24 @@ object BroadcastVideo {
 
     fun createMediaCodecSelector(videoDecoderMode: Int): MediaCodecSelector {
         return MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-            val all = MediaCodecSelector.DEFAULT.getDecoderInfos(
+            var all = MediaCodecSelector.DEFAULT.getDecoderInfos(
                 mimeType,
                 requiresSecureDecoder,
                 requiresTunnelingDecoder,
             )
+            // Hardware Android TV boxes may register DRA under either "audio/dra" or "audio/vnd.dra"
+            if (all.isEmpty() && AvsTsSupport.isDraMime(mimeType)) {
+                val altMime = if (mimeType == AvsTsSupport.MIME_AUDIO_DRA) {
+                    AvsTsSupport.MIME_AUDIO_VND_DRA
+                } else {
+                    AvsTsSupport.MIME_AUDIO_DRA
+                }
+                all = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                    altMime,
+                    requiresSecureDecoder,
+                    requiresTunnelingDecoder,
+                )
+            }
             if (all.size <= 1 || !mimeType.startsWith("video/", ignoreCase = true)) {
                 return@MediaCodecSelector all
             }
@@ -263,6 +278,7 @@ object BroadcastVideo {
             mime.contains("eac3") || mime.contains("ec-3") -> 52
             mime.contains("flac") || mime.contains("raw") -> 50
             mime.contains("ac3") || mime.contains("dts") -> 45
+            mime.contains("dra") -> 44
             mime.contains("opus") || mime.contains("mp4a") || mime.contains("aac") -> 36
             mime.contains("mpeg") -> 22
             else -> 15
@@ -609,6 +625,42 @@ class BroadcastRenderersFactory(
                 EXTENSION_RENDERER_MODE_PREFER
             },
         )
+    }
+
+    override fun buildAudioRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        audioSink: AudioSink,
+        eventHandler: Handler,
+        eventListener: AudioRendererEventListener,
+        out: ArrayList<Renderer>,
+    ) {
+        val startIndex = out.size
+        super.buildAudioRenderers(
+            context,
+            extensionRendererMode,
+            mediaCodecSelector,
+            enableDecoderFallback,
+            audioSink,
+            eventHandler,
+            eventListener,
+            out,
+        )
+        val draRenderer = DraAudioRenderer(
+            context = context,
+            eventHandler = eventHandler,
+            eventListener = eventListener,
+            audioSink = audioSink,
+        )
+        if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER) {
+            // Software-preferred mode: decode DRA directly to 16-bit PCM via pure-Java DraDecoder
+            out.add(startIndex, draRenderer)
+        } else {
+            // Hardware-preferred mode: try system MediaCodec DRA first, fall back to pure-Java PCM
+            out.add(draRenderer)
+        }
     }
 
     override fun buildVideoRenderers(
