@@ -7,16 +7,17 @@ import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -201,7 +202,7 @@ object ChannelLogoLoader {
             inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight)
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeFile(file.absolutePath, opts)
+        return BitmapFactory.decodeFile(file.absolutePath, opts)?.let(::trimTransparentBounds)
     }
 
     private fun decodeBytesScaled(bytes: ByteArray): Bitmap? {
@@ -212,7 +213,48 @@ object ChannelLogoLoader {
             inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight)
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.let(::trimTransparentBounds)
+    }
+
+    /**
+     * Trims excessive transparent padding around channel PNGs so logos with wide empty
+     * margins render at the same visual scale as tight/full-bleed channel logos.
+     */
+    private fun trimTransparentBounds(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w < 4 || h < 4 || !src.hasAlpha()) return src
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until h) {
+            val rowOff = y * w
+            for (x in 0 until w) {
+                val alpha = (pixels[rowOff + x] ushr 24) and 0xFF
+                if (alpha >= 14) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return src
+        val left = (minX - 1).coerceAtLeast(0)
+        val top = (minY - 1).coerceAtLeast(0)
+        val right = (maxX + 1).coerceAtMost(w - 1)
+        val bottom = (maxY + 1).coerceAtMost(h - 1)
+        val cw = right - left + 1
+        val ch = bottom - top + 1
+        if (cw <= 0 || ch <= 0 || (cw >= w - 2 && ch >= h - 2)) return src
+        return runCatching {
+            val cropped = Bitmap.createBitmap(src, left, top, cw, ch)
+            if (cropped !== src) src.recycle()
+            cropped
+        }.getOrDefault(src)
     }
 
     private fun computeSampleSize(width: Int, height: Int): Int {
@@ -250,37 +292,60 @@ object ChannelLogoLoader {
 }
 
 /**
- * Displays a channel logo when available; renders nothing (zero gap) while loading or if unavailable.
+ * Displays a channel logo centered inside a uniform bounded slot so narrow/square
+ * logos and wide horizontal logos stay visually balanced and keep channel names
+ * aligned in lists. When [reserveSlot] is false and no logo is loaded, renders nothing.
  */
 @Composable
 fun ChannelLogoImage(
     url: String,
-    maxWidth: Dp,
-    maxHeight: Dp,
+    slotWidth: Dp,
+    slotHeight: Dp,
     trailingSpace: Dp = 0.dp,
+    reserveSlot: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    if (url.isEmpty()) return
     val context = LocalContext.current
     var bitmap by remember(url) { mutableStateOf(ChannelLogoLoader.getCached(url)) }
 
     LaunchedEffect(url) {
-        if (bitmap == null) {
+        if (url.isNotEmpty() && bitmap == null) {
             ChannelLogoLoader.load(context, url) { loaded ->
                 if (loaded != null) bitmap = loaded
             }
         }
     }
 
-    val bmp = bitmap ?: return
-    Image(
-        bitmap = bmp,
-        contentDescription = null,
-        contentScale = ContentScale.Fit,
-        modifier = modifier
-            .widthIn(max = maxWidth)
-            .heightIn(max = maxHeight),
-    )
+    val bmp = bitmap
+    if (bmp == null) {
+        if (reserveSlot) {
+            Spacer(modifier.width(slotWidth + trailingSpace))
+        }
+        return
+    }
+
+    // Equalize perceived visual area: gently restrain tall/square logos so they don't
+    // dwarf wide horizontal logos (e.g. 1:1 provincial TV vs 2.5:1 broadcaster banners).
+    val aspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()
+    val heightScale = when {
+        aspect < 1.15f -> 0.84f
+        aspect < 1.55f -> 0.92f
+        else -> 1f
+    }
+    val targetH = slotHeight * heightScale
+    val targetW = slotWidth
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier.size(slotWidth, slotHeight),
+    ) {
+        Image(
+            bitmap = bmp,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.size(targetW, targetH),
+        )
+    }
     if (trailingSpace > 0.dp) {
         Spacer(Modifier.width(trailingSpace))
     }

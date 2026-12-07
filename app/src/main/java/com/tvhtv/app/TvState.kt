@@ -90,6 +90,7 @@ data class TvUiState(
     val audioDecoderMode: Int = 0,
     val zapDirection: Int = ZAP_DOWN_NEXT,
     val backRecallEnabled: Boolean = true,
+    val digitTimeoutMs: Int = 2500,
     val reminderLeadMin: Int = 1,
     val showLogos: Boolean = true,
     val streamMeta: String = "",
@@ -133,6 +134,8 @@ data class TvUiState(
         val VIDEO_DECODER_LABELS = listOf("硬解优先", "软解优先")
         val AUDIO_DECODER_LABELS = listOf("软解优先", "硬解优先")
         val ZAP_DIRECTION_LABELS = listOf("下键下一台", "上键下一台")
+        val DIGIT_TIMEOUT_OPTIONS = listOf(1500, 2500, 3500, 5000)
+        fun digitTimeoutLabel(ms: Int): String = String.format(java.util.Locale.US, "%.1f 秒", ms / 1000f)
         val REMINDER_LEAD_OPTIONS = listOf(0, 1, 2, 5)
         fun reminderLeadLabel(min: Int): String = if (min <= 0) "准点" else "提前 ${min} 分钟"
     }
@@ -227,6 +230,7 @@ interface TvActions {
     fun cycleAudioDecoderMode(delta: Int)
     fun cycleZapDirection(delta: Int)
     fun toggleBackRecall()
+    fun cycleDigitTimeout(delta: Int)
     fun cycleReminderLead(delta: Int)
     fun toggleShowLogos()
     fun toggleWebRemote()

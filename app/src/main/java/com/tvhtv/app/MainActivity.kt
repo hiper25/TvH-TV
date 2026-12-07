@@ -278,6 +278,8 @@ class MainActivity : ComponentActivity(), TvActions {
         val savedZapDirection = prefs.getInt("zap_direction", TvUiState.ZAP_DOWN_NEXT)
             .coerceIn(0, TvUiState.ZAP_DIRECTION_LABELS.lastIndex)
         val savedBackRecall = prefs.getBoolean("back_recall_enabled", true)
+        val savedDigitTimeoutMs = prefs.getInt("digit_timeout_ms", 2500)
+            .let { if (it in TvUiState.DIGIT_TIMEOUT_OPTIONS) it else 2500 }
         val savedReminderLead = prefs.getInt("reminder_lead_min", 1)
             .let { if (it in TvUiState.REMINDER_LEAD_OPTIONS) it else 1 }
         val savedShowLogos = prefs.getBoolean("show_logos", true)
@@ -321,6 +323,7 @@ class MainActivity : ComponentActivity(), TvActions {
             audioDecoderMode = savedAudioDecoderMode,
             zapDirection = savedZapDirection,
             backRecallEnabled = savedBackRecall,
+            digitTimeoutMs = savedDigitTimeoutMs,
             reminderLeadMin = savedReminderLead,
             showLogos = savedShowLogos,
             favorites = savedFavs,
@@ -922,6 +925,15 @@ class MainActivity : ComponentActivity(), TvActions {
         prefs.edit().putBoolean("back_recall_enabled", next).apply()
         uiState = uiState.copy(backRecallEnabled = next)
         showNotice(if (next) "返回键切回上一台：已开启" else "返回键切回上一台：已关闭")
+    }
+
+    override fun cycleDigitTimeout(delta: Int) {
+        val opts = TvUiState.DIGIT_TIMEOUT_OPTIONS
+        val curIdx = opts.indexOf(uiState.digitTimeoutMs).let { if (it < 0) 1 else it }
+        val next = opts[(curIdx + delta + opts.size) % opts.size]
+        prefs.edit().putInt("digit_timeout_ms", next).apply()
+        uiState = uiState.copy(digitTimeoutMs = next)
+        showNotice("数字选台等待：${TvUiState.digitTimeoutLabel(next)}（按确认可立即跳转）")
     }
 
     override fun cycleReminderLead(delta: Int) {
@@ -2213,6 +2225,13 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     private fun handleBack() {
+        if (digits.isNotEmpty()) {
+            digits = ""
+            uiHandler.removeCallbacks(commitDigitsTask)
+            uiHandler.removeCallbacks(hideBadgeTask)
+            uiState = uiState.copy(badgeText = null)
+            return
+        }
         val st = uiState
         when {
             st.osd == OsdMode.EPG && st.epgDetail != null -> showEpgDetail(null)
@@ -2306,15 +2325,24 @@ class MainActivity : ComponentActivity(), TvActions {
             }
         }
 
-        // Numeric channel zapping (0-9)
+        // Numeric channel zapping (0-9) with configurable wait & instant OK confirm
         if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
             if (event.repeatCount != 0) return true
             if (digits.length >= 4) digits = ""
             digits += ('0' + (code - KeyEvent.KEYCODE_0))
+            val waitMs = uiState.digitTimeoutMs.toLong()
             uiHandler.removeCallbacks(commitDigitsTask)
-            uiHandler.postDelayed(commitDigitsTask, DIGIT_COMMIT_MS)
+            uiHandler.postDelayed(commitDigitsTask, waitMs)
             val match = matchByNumber(digits)
-            showBadge(if (match != null) "$digits  ${match.name}" else "频道 $digits", DIGIT_COMMIT_MS + 400L)
+            val label = if (match != null) "$digits  ${match.name} · 按 OK 立即跳转" else "频道 $digits"
+            showBadge(label, waitMs + 400L)
+            return true
+        }
+        if (digits.isNotEmpty()
+            && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER)
+        ) {
+            uiHandler.removeCallbacks(commitDigitsTask)
+            commitDigits()
             return true
         }
 
@@ -2464,7 +2492,6 @@ class MainActivity : ComponentActivity(), TvActions {
         private const val PROGRAM_ALERT_TIMEOUT_MS = 8500L
         private const val REMINDER_ALERT_TIMEOUT_MS = 15_000L
         private const val UPDATE_TOAST_TIMEOUT_MS = 15_000L
-        private const val DIGIT_COMMIT_MS = 900L
         private const val EXIT_CONFIRM_MS = 2000L
         private const val BUFFERING_WATCHDOG_MS = 9000L
         private val STREAM_RETRY_DELAYS_MS = longArrayOf(1200L, 2000L, 3000L, 4000L)

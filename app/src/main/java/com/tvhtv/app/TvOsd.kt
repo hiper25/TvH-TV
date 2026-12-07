@@ -486,8 +486,8 @@ private fun InfobarOsd(
             if (logoUrl.isNotEmpty()) {
                 ChannelLogoImage(
                     url = logoUrl,
-                    maxWidth = 48.dp,
-                    maxHeight = 32.dp,
+                    slotWidth = 46.dp,
+                    slotHeight = 28.dp,
                     trailingSpace = 10.dp,
                 )
             }
@@ -712,8 +712,8 @@ private fun ProgramAlertCard(
             if (alert.logoUrl.isNotEmpty()) {
                 ChannelLogoImage(
                     url = alert.logoUrl,
-                    maxWidth = 28.dp,
-                    maxHeight = 18.dp,
+                    slotWidth = 28.dp,
+                    slotHeight = 17.dp,
                     trailingSpace = 6.dp,
                 )
             }
@@ -959,6 +959,9 @@ private fun ChannelsDrawerOsd(
                     )
                 }
             } else {
+                val hasAnyLogo = remember(visible, state.showLogos, state.channelLogos) {
+                    state.showLogos && visible.any { state.logoUrlFor(it).isNotEmpty() }
+                }
                 LazyColumn(
                     state = chanListState,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
@@ -973,6 +976,7 @@ private fun ChannelsDrawerOsd(
                             number = ch.number,
                             name = ch.name,
                             logoUrl = state.logoUrlFor(ch),
+                            reserveLogoSlot = hasAnyLogo,
                             programTitle = progTitle,
                             isPlaying = playing,
                             isFavorite = fav,
@@ -1065,6 +1069,7 @@ private fun ChannelRow(
     number: String,
     name: String,
     logoUrl: String,
+    reserveLogoSlot: Boolean,
     programTitle: String?,
     isPlaying: Boolean,
     isFavorite: Boolean,
@@ -1130,12 +1135,13 @@ private fun ChannelRow(
                 modifier = Modifier.width(32.dp),
             )
         }
-        if (logoUrl.isNotEmpty()) {
+        if (logoUrl.isNotEmpty() || reserveLogoSlot) {
             ChannelLogoImage(
                 url = logoUrl,
-                maxWidth = 34.dp,
-                maxHeight = 22.dp,
+                slotWidth = 34.dp,
+                slotHeight = 20.dp,
                 trailingSpace = 8.dp,
+                reserveSlot = reserveLogoSlot,
             )
         }
         Column(
@@ -1349,6 +1355,9 @@ private fun EnigmaEpgOsd(
         // Body: Left mini channel rail | Right translucent schedule list
         Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
             val allowLeftFocus = state.epgDetail == null && !lockLeftRailFocus
+            val hasAnyEpgLogo = remember(state.channels, state.showLogos, state.channelLogos) {
+                state.showLogos && state.channels.any { state.logoUrlFor(it).isNotEmpty() }
+            }
             LazyColumn(
                 state = chanListState,
                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 5.dp),
@@ -1363,6 +1372,7 @@ private fun EnigmaEpgOsd(
                         number = ch.number,
                         name = ch.name,
                         logoUrl = state.logoUrlFor(ch),
+                        reserveLogoSlot = hasAnyEpgLogo,
                         isSelected = ch.id == activeChanId,
                         canFocus = allowLeftFocus,
                         focusRequester = if (ch.id == activeChanId) activeChanReq else null,
@@ -1521,6 +1531,7 @@ private fun EpgChannelRow(
     number: String,
     name: String,
     logoUrl: String,
+    reserveLogoSlot: Boolean,
     isSelected: Boolean,
     canFocus: Boolean,
     focusRequester: FocusRequester?,
@@ -1574,12 +1585,13 @@ private fun EpgChannelRow(
                 maxLines = 1,
             )
         }
-        if (logoUrl.isNotEmpty()) {
+        if (logoUrl.isNotEmpty() || reserveLogoSlot) {
             ChannelLogoImage(
                 url = logoUrl,
-                maxWidth = 26.dp,
-                maxHeight = 17.dp,
+                slotWidth = 26.dp,
+                slotHeight = 16.dp,
                 trailingSpace = 6.dp,
+                reserveSlot = reserveLogoSlot,
             )
         }
         Text(
@@ -2235,9 +2247,10 @@ private fun RightMenuOsd(
                 )
             }
             MenuRow(
-                icon = "live",
+                icon = "info",
                 label = "当前节目信息",
-                value = "← 键",
+                value = "键",
+                valueIcon = "arrow-left",
                 valueColor = TvColors.TextMuted,
                 onClick = { actions.setOsd(OsdMode.INFOBAR) },
             )
@@ -2336,6 +2349,15 @@ private fun RightMenuOsd(
                 onLeft = actions::toggleBackRecall,
                 onRight = actions::toggleBackRecall,
                 onClick = actions::toggleBackRecall,
+            )
+            MenuRow(
+                icon = "dial",
+                label = "数字选台等待",
+                value = TvUiState.digitTimeoutLabel(state.digitTimeoutMs),
+                valueColor = TvColors.Accent,
+                onLeft = { actions.cycleDigitTimeout(-1) },
+                onRight = { actions.cycleDigitTimeout(1) },
+                onClick = { actions.cycleDigitTimeout(1) },
             )
             MenuRow(
                 icon = "bell",
@@ -2917,6 +2939,7 @@ private fun MenuRow(
     icon: String,
     label: String,
     value: String? = null,
+    valueIcon: String? = null,
     valueColor: Color = TvColors.TextSub,
     modifier: Modifier = Modifier,
     onLeft: (() -> Unit)? = null,
@@ -2955,15 +2978,24 @@ private fun MenuRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        if (value != null) {
+        if (value != null || valueIcon != null) {
             Spacer(Modifier.width(8.dp))
-            Text(
-                text = value,
-                color = if (isFocused) TvColors.Text else valueColor,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
+            val resolvedValueColor = if (isFocused) TvColors.Text else valueColor
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (valueIcon != null) {
+                    TvGlyph(valueIcon, resolvedValueColor, Modifier.size(12.dp))
+                    if (value != null) Spacer(Modifier.width(3.dp))
+                }
+                if (value != null) {
+                    Text(
+                        text = value,
+                        color = resolvedValueColor,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }

@@ -100,8 +100,8 @@ private val EnigmaTypography = Typography().let { base ->
 }
 
 private val STAR_POINTS = floatArrayOf(
-    14.9f, 9f, 21f, 9.9f, 16.5f, 14.3f, 17.6f, 20.5f,
-    12f, 17.5f, 6.4f, 20.5f, 7.5f, 14.3f, 3f, 9.9f, 9.1f, 9f,
+    14.9f, 9.25f, 21f, 10.15f, 16.5f, 14.55f, 17.6f, 20.75f,
+    12f, 17.75f, 6.4f, 20.75f, 7.5f, 14.55f, 3f, 10.15f, 9.1f, 9.25f,
 )
 
 @Composable
@@ -134,12 +134,12 @@ fun TvGlyph(
 
         when (name) {
             "list" -> {
-                drawLine(tint, pt(8f, 6f), pt(20f, 6f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(8f, 12f), pt(20f, 12f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(8f, 18f), pt(20f, 18f), stroke.width, StrokeCap.Round)
-                drawCircle(tint, 1.1f * s, pt(4f, 6f))
-                drawCircle(tint, 1.1f * s, pt(4f, 12f))
-                drawCircle(tint, 1.1f * s, pt(4f, 18f))
+                drawLine(tint, pt(8.5f, 6f), pt(19.5f, 6f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(8.5f, 12f), pt(19.5f, 12f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(8.5f, 18f), pt(19.5f, 18f), stroke.width, StrokeCap.Round)
+                drawCircle(tint, 1.15f * s, pt(4.5f, 6f))
+                drawCircle(tint, 1.15f * s, pt(4.5f, 12f))
+                drawCircle(tint, 1.15f * s, pt(4.5f, 18f))
             }
             "guide" -> {
                 drawRoundRect(tint, pt(3f, 4f), Size(18f * s, 16f * s), CornerRadius(2f * s), style = stroke)
@@ -155,7 +155,7 @@ fun TvGlyph(
             }
             "star", "star-filled" -> {
                 path1.reset()
-                val start = pt(12f, 3f)
+                val start = pt(12f, 3.25f)
                 path1.moveTo(start.x, start.y)
                 var i = 0
                 while (i < STAR_POINTS.size) {
@@ -252,20 +252,41 @@ fun TvGlyph(
             }
             "recall" -> {
                 path1.reset()
-                val r1 = pt(9f, 6.5f); val r2 = pt(4.5f, 10.5f); val r3 = pt(9f, 14.5f)
+                val r1 = pt(9f, 6f); val r2 = pt(5f, 9.8f); val r3 = pt(9f, 13.6f)
                 path1.moveTo(r1.x, r1.y); path1.lineTo(r2.x, r2.y); path1.lineTo(r3.x, r3.y)
                 drawPath(path1, tint, style = stroke)
-                drawLine(tint, pt(5f, 10.5f), pt(15.5f, 10.5f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(5.5f, 9.8f), pt(15f, 9.8f), stroke.width, StrokeCap.Round)
                 drawArc(
                     color = tint,
                     startAngle = -90f,
                     sweepAngle = 180f,
                     useCenter = false,
-                    topLeft = pt(12f, 10.5f),
-                    size = Size(7f * s, 7.5f * s),
+                    topLeft = pt(11f, 9.8f),
+                    size = Size(8f * s, 8.2f * s),
                     style = stroke,
                 )
-                drawLine(tint, pt(11f, 18f), pt(15.5f, 18f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(10.5f, 18f), pt(15f, 18f), stroke.width, StrokeCap.Round)
+            }
+            "dial" -> {
+                val xs = floatArrayOf(6.5f, 12f, 17.5f)
+                val ys = floatArrayOf(6.5f, 12f, 17.5f)
+                for (yy in ys) {
+                    for (xx in xs) {
+                        drawCircle(tint, 1.35f * s, pt(xx, yy), style = Fill)
+                    }
+                }
+            }
+            "info" -> {
+                drawCircle(tint, 8.5f * s, pt(12f, 12f), style = stroke)
+                drawCircle(tint, 1.15f * s, pt(12f, 8.1f), style = Fill)
+                drawLine(tint, pt(12f, 11.4f), pt(12f, 16.2f), stroke.width, StrokeCap.Round)
+            }
+            "arrow-left" -> {
+                drawLine(tint, pt(19f, 12f), pt(5.5f, 12f), stroke.width, StrokeCap.Round)
+                path1.reset()
+                val a1 = pt(10.5f, 7f); val a2 = pt(5.2f, 12f); val a3 = pt(10.5f, 17f)
+                path1.moveTo(a1.x, a1.y); path1.lineTo(a2.x, a2.y); path1.lineTo(a3.x, a3.y)
+                drawPath(path1, tint, style = stroke)
             }
             "swap" -> {
                 drawLine(tint, pt(8f, 5f), pt(8f, 19f), stroke.width, StrokeCap.Round)
@@ -280,7 +301,7 @@ fun TvGlyph(
                 drawPath(path2, tint, style = stroke)
             }
             "update" -> {
-                drawLine(tint, pt(12f, 4f), pt(12f, 15f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(12f, 4.5f), pt(12f, 15f), stroke.width, StrokeCap.Round)
                 path1.reset()
                 val a1 = pt(8f, 11.2f); val a2 = pt(12f, 15.2f); val a3 = pt(16f, 11.2f)
                 path1.moveTo(a1.x, a1.y); path1.lineTo(a2.x, a2.y); path1.lineTo(a3.x, a3.y)
@@ -297,9 +318,9 @@ fun TvGlyph(
             }
             "logo" -> {
                 drawRoundRect(tint, pt(3f, 5f), Size(18f * s, 14f * s), CornerRadius(2.4f * s), style = stroke)
-                drawCircle(tint, 1.6f * s, pt(8.5f, 10f), style = Fill)
+                drawCircle(tint, 1.55f * s, pt(8.5f, 9.8f), style = Fill)
                 path1.reset()
-                val p1 = pt(5.5f, 16.5f); val p2 = pt(10.5f, 12f); val p3 = pt(13.5f, 14.8f); val p4 = pt(16f, 11.5f); val p5 = pt(19f, 16.5f)
+                val p1 = pt(5.5f, 16.5f); val p2 = pt(10.2f, 12f); val p3 = pt(13.2f, 14.8f); val p4 = pt(15.6f, 11.6f); val p5 = pt(18.5f, 16.5f)
                 path1.moveTo(p1.x, p1.y); path1.lineTo(p2.x, p2.y); path1.lineTo(p3.x, p3.y); path1.lineTo(p4.x, p4.y); path1.lineTo(p5.x, p5.y)
                 drawPath(path1, tint, style = stroke)
             }
@@ -313,23 +334,23 @@ fun TvGlyph(
             "sync" -> {
                 drawArc(
                     color = tint,
-                    startAngle = 35f,
-                    sweepAngle = 290f,
+                    startAngle = 38f,
+                    sweepAngle = 284f,
                     useCenter = false,
-                    topLeft = pt(4.5f, 4.5f),
-                    size = Size(15f * s, 15f * s),
+                    topLeft = pt(4.8f, 4.8f),
+                    size = Size(14.4f * s, 14.4f * s),
                     style = stroke,
                 )
                 path1.reset()
-                val a = pt(16.5f, 4.5f); val b = pt(19.5f, 7.5f); val c = pt(16f, 9f)
+                val a = pt(17.9f, 4.1f); val b = pt(17.7f, 7.6f); val c = pt(14.3f, 7.3f)
                 path1.moveTo(a.x, a.y); path1.lineTo(b.x, b.y); path1.lineTo(c.x, c.y)
                 drawPath(path1, tint, style = stroke)
             }
             "live" -> {
-                drawLine(tint, pt(5f, 11f), pt(5f, 17f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(10f, 6f), pt(10f, 19f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(15f, 9f), pt(15f, 17f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(20f, 12f), pt(20f, 16f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(4.5f, 9.5f), pt(4.5f, 15.5f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(9.5f, 5.5f), pt(9.5f, 18.5f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(14.5f, 8f), pt(14.5f, 16.5f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(19.5f, 10.5f), pt(19.5f, 14.5f), stroke.width, StrokeCap.Round)
             }
             else -> {
                 drawLine(tint, pt(4f, 6f), pt(20f, 6f), stroke.width, StrokeCap.Round)
