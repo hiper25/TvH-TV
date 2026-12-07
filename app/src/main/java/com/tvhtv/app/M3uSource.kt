@@ -9,6 +9,51 @@ import java.io.File
 import java.util.UUID
 
 /**
+ * Snapshot + mutation contract shared between LanConfigServer (8989) and WebRemoteServer (8998)
+ * for managing multiple M3U sources, priority ordering, enable/disable toggles, and grouping policy.
+ */
+data class M3uWebSnapshot(
+    val sources: List<M3uSource>,
+    val groupMode: Int,
+    val mergeDuplicates: Boolean,
+) {
+    fun toJson(): JSONObject {
+        val arr = JSONArray()
+        for (src in sources) arr.put(src.toJson())
+        return JSONObject()
+            .put("ok", true)
+            .put("groupMode", groupMode)
+            .put("mergeDuplicates", mergeDuplicates)
+            .put("sources", arr)
+    }
+}
+
+data class M3uActionResult(
+    val ok: Boolean,
+    val error: String = "",
+    val addedCount: Int = 0,
+    val snapshot: M3uWebSnapshot? = null,
+) {
+    fun toJson(): JSONObject {
+        val obj = snapshot?.toJson() ?: JSONObject()
+        obj.put("ok", ok)
+        if (error.isNotEmpty()) obj.put("error", error)
+        if (addedCount > 0) obj.put("added", addedCount)
+        return obj
+    }
+}
+
+interface M3uWebController {
+    fun getSnapshot(): M3uWebSnapshot
+    fun addUrls(name: String, rawUrls: String): M3uActionResult
+    fun toggleSource(id: String): M3uActionResult
+    fun moveSource(id: String, delta: Int): M3uActionResult
+    fun deleteSource(id: String): M3uActionResult
+    fun updateSettings(groupMode: Int?, mergeDuplicates: Boolean?): M3uActionResult
+    fun uploadFile(customName: String, filename: String, bytes: ByteArray): M3uUploadResult
+}
+
+/**
  * Immutable descriptor for a single M3U playlist source (remote URL or uploaded local file).
  */
 @Immutable

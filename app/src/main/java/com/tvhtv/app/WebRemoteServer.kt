@@ -25,15 +25,14 @@ data class M3uUploadResult(
 /**
  * Embedded LAN Web Remote Control server on a dedicated port (8998), separate from
  * LanConfigServer (8989). Designed for TV boxes without a physical MENU key (e.g.
- * International Mi Box) and for convenient phone/PC control & local M3U file upload.
+ * International Mi Box) and for convenient phone/PC control & multi-M3U management.
  */
 class WebRemoteServer(
     private val statusProvider: () -> RemoteStatusSnapshot,
     private val channelsProvider: () -> List<RemoteChannelItem>,
     private val onKeyCommand: (String) -> Unit,
     private val onTuneChannel: (String) -> Boolean,
-    private val onUploadM3u: (filename: String, bytes: ByteArray) -> M3uUploadResult,
-    private val onDeleteM3u: () -> Unit,
+    private val m3uController: M3uWebController,
 ) {
     data class RemoteStatusSnapshot(
         val channelId: String,
@@ -52,6 +51,7 @@ class WebRemoteServer(
         val name: String,
         val group: String,
         val tuned: Boolean,
+        val routeCount: Int = 1,
     )
 
     private val running = AtomicBoolean(false)
@@ -128,6 +128,7 @@ class WebRemoteServer(
 
             var contentLength = -1
             var rawFileNameHeader = ""
+            var rawSourceNameHeader = ""
             while (true) {
                 val hdr = readLine(input) ?: break
                 if (hdr.isEmpty()) break
@@ -138,6 +139,7 @@ class WebRemoteServer(
                     when (key) {
                         "content-length" -> contentLength = value.toIntOrNull() ?: -1
                         "x-file-name" -> rawFileNameHeader = value
+                        "x-source-name" -> rawSourceNameHeader = value
                     }
                 }
             }
@@ -158,7 +160,8 @@ class WebRemoteServer(
                                 .put("number", ch.number)
                                 .put("name", ch.name)
                                 .put("group", ch.group)
-                                .put("tuned", ch.tuned),
+                                .put("tuned", ch.tuned)
+                                .put("routes", ch.routeCount),
                         )
                     }
                     sendJson(client, 200, JSONObject().put("channels", arr))
@@ -181,6 +184,45 @@ class WebRemoteServer(
                     val ok = id.isNotEmpty() && onTuneChannel(id)
                     sendJson(client, if (ok) 200 else 404, JSONObject().put("ok", ok))
                 }
+                method == "GET" && path == "/api/m3u-sources" -> {
+                    sendJson(client, 200, m3uController.getSnapshot().toJson())
+                }
+                method == "POST" && path == "/api/m3u-sources/add-url" -> {
+                    val body = readBody(input, contentLength, 65536) ?: ByteArray(0)
+                    val params = parseForm(String(body, StandardCharsets.UTF_8))
+                    val res = m3uController.addUrls(
+                        name = params["name"].orEmpty().trim(),
+                        rawUrls = params["url"].orEmpty(),
+                    )
+                    sendJson(client, if (res.ok) 200 else 400, res.toJson())
+                }
+                method == "POST" && path == "/api/m3u-sources/toggle" -> {
+                    val body = readBody(input, contentLength, MAX_API_BYTES) ?: ByteArray(0)
+                    val params = parseForm(String(body, StandardCharsets.UTF_8))
+                    val res = m3uController.toggleSource(params["id"].orEmpty().trim())
+                    sendJson(client, if (res.ok) 200 else 400, res.toJson())
+                }
+                method == "POST" && path == "/api/m3u-sources/move" -> {
+                    val body = readBody(input, contentLength, MAX_API_BYTES) ?: ByteArray(0)
+                    val params = parseForm(String(body, StandardCharsets.UTF_8))
+                    val dir = params["dir"]?.toIntOrNull() ?: 0
+                    val res = m3uController.moveSource(params["id"].orEmpty().trim(), dir)
+                    sendJson(client, if (res.ok) 200 else 400, res.toJson())
+                }
+                method == "POST" && path == "/api/m3u-sources/delete" -> {
+                    val body = readBody(input, contentLength, MAX_API_BYTES) ?: ByteArray(0)
+                    val params = parseForm(String(body, StandardCharsets.UTF_8))
+                    val res = m3uController.deleteSource(params["id"].orEmpty().trim())
+                    sendJson(client, if (res.ok) 200 else 400, res.toJson())
+                }
+                method == "POST" && path == "/api/m3u-sources/settings" -> {
+                    val body = readBody(input, contentLength, MAX_API_BYTES) ?: ByteArray(0)
+                    val params = parseForm(String(body, StandardCharsets.UTF_8))
+                    val groupMode = params["groupMode"]?.toIntOrNull()
+                    val mergeDup = params["mergeDuplicates"]?.let { it == "true" || it == "1" }
+                    val res = m3uController.updateSettings(groupMode, mergeDup)
+                    sendJson(client, if (res.ok) 200 else 400, res.toJson())
+                }
                 method == "POST" && path == "/api/upload-m3u" -> {
                     if (contentLength <= 0) {
                         sendJson(client, 400, JSONObject().put("ok", false).put("error", "上传文件为空"))
@@ -196,17 +238,14 @@ class WebRemoteServer(
                         return
                     }
                     val filename = sanitizeFilename(decode(rawFileNameHeader))
-                    val res = onUploadM3u(filename, bytes)
+                    val customName = decode(rawSourceNameHeader).trim().take(24)
+                    val res = m3uController.uploadFile(customName, filename, bytes)
                     val obj = JSONObject()
                         .put("ok", res.ok)
                         .put("filename", res.filename)
                         .put("channels", res.channelCount)
                         .put("error", res.error)
                     sendJson(client, if (res.ok) 200 else 400, obj)
-                }
-                method == "POST" && path == "/api/delete-m3u" -> {
-                    onDeleteM3u()
-                    sendJson(client, 200, JSONObject().put("ok", true))
                 }
                 else -> {
                     sendResponse(client, 404, "text/plain; charset=UTF-8", "Not Found".toByteArray(StandardCharsets.UTF_8))
@@ -352,22 +391,41 @@ button.btn.accent small{color:#cfe6ff}
 .numpad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 .numpad button{height:46px;font-size:16px}
 .numpad .zero{grid-column:2}
-.search{width:100%;background:#121a26;border:1px solid #27374f;border-radius:10px;color:#fff;padding:10px 12px;font-size:14px;margin-bottom:10px;user-select:text}
-.search:focus{outline:none;border-color:#5fa8f5}
+.search,.inp{width:100%;background:#121a26;border:1px solid #27374f;border-radius:10px;color:#fff;padding:10px 12px;font-size:13.5px;margin-bottom:8px;user-select:text;font-family:inherit}
+textarea.inp{min-height:62px;resize:vertical}
+.search:focus,.inp:focus{outline:none;border-color:#5fa8f5}
 .ch-list{max-height:62vh;overflow-y:auto;display:flex;flex-direction:column;gap:6px}
 .ch-item{display:flex;align-items:center;gap:10px;background:#131c29;border:1px solid #212f44;border-radius:10px;padding:10px 12px;cursor:pointer;text-align:left;color:#eef3fa;width:100%}
 .ch-item:active{background:#22354e}
 .ch-item.tuned{border-color:#5fa8f5;background:#192a42}
 .ch-item .cname{flex:1;font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ch-item .cgroup{font-size:11px;color:#8297b2;background:#1b2638;padding:2px 7px;border-radius:99px;max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.card{background:#131b27;border:1px solid #223045;border-radius:12px;padding:15px}
-.card h3{margin:0 0 6px;font-size:15px}
-.card p{margin:0 0 12px;font-size:12.5px;color:#8fa3be;line-height:1.55}
-.file-box{display:block;border:1.5px dashed #334a69;border-radius:10px;padding:18px 12px;text-align:center;background:#0e1520;cursor:pointer;margin-bottom:10px}
+.card{background:#131b27;border:1px solid #223045;border-radius:12px;padding:14px;margin-bottom:12px}
+.card h3{margin:0 0 6px;font-size:14.5px}
+.card p{margin:0 0 10px;font-size:12px;color:#8fa3be;line-height:1.5}
+.policy{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.pbox{background:#0d141f;border:1px solid #202d41;border-radius:9px;padding:8px}
+.pbox .pl{font-size:11px;color:#8fa3be;margin-bottom:6px}
+.seg{display:flex;gap:4px}
+.seg button{flex:1;background:#152030;color:#9eb0c9;border:1px solid #25344b;border-radius:6px;padding:6px 3px;font-size:11px;cursor:pointer}
+.seg button.on{background:#1e4a7a;border-color:#5fa8f5;color:#fff;font-weight:600}
+.src-list{display:flex;flex-direction:column;gap:7px}
+.src-item{background:#0e1520;border:1px solid #223045;border-radius:9px;padding:8px 9px;display:flex;align-items:center;gap:7px}
+.src-item.off{opacity:.56}
+.tag{font-size:10px;font-weight:600;padding:2px 6px;border-radius:5px;white-space:nowrap}
+.tag.url{background:#153150;color:#7cc0ff}
+.tag.file{background:#342a14;color:#e8be5a}
+.src-meta{flex:1;min-width:0}
+.src-name{font-size:12.5px;font-weight:600;color:#eef3fa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.src-sub{font-size:10.5px;color:#7e93ae;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.ops{display:flex;gap:4px}
+.op{background:#152030;color:#c7d8ee;border:1px solid #2a3b55;border-radius:6px;padding:5px 7px;font-size:11px;cursor:pointer}
+.op.on{background:#19446f;border-color:#5fa8f5;color:#fff}
+.op.del{background:#311a21;border-color:#5f2d39;color:#ff9aa8}
+.file-box{display:block;border:1.5px dashed #334a69;border-radius:10px;padding:14px 10px;text-align:center;background:#0e1520;cursor:pointer;margin-bottom:8px}
 .file-box input{display:none}
-.file-name{font-size:13px;color:#cfe2f8;margin-top:4px;word-break:break-all}
-.badge-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#102235;border:1px solid #294c73;border-radius:9px;padding:9px 11px;margin-bottom:12px;font-size:12.5px;color:#b8d9fb}
-.msg{margin-top:10px;font-size:12.5px;min-height:18px;color:#7cc0ff}
+.file-name{font-size:12.5px;color:#cfe2f8;margin-top:4px;word-break:break-all}
+.msg{margin-top:8px;font-size:12px;min-height:16px;color:#7cc0ff}
 .msg.err{color:#ff8b94}
 .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#1f324a;border:1px solid #4c8cd4;color:#fff;font-size:12.5px;padding:7px 14px;border-radius:99px;opacity:0;pointer-events:none;transition:opacity .18s}
 .toast.show{opacity:1}
@@ -389,7 +447,7 @@ button.btn.accent small{color:#cfe6ff}
   <div class="tabs">
     <button class="tab active" onclick="switchTab('remote',this)">遥控器</button>
     <button class="tab" onclick="switchTab('channels',this)">频道直选</button>
-    <button class="tab" onclick="switchTab('m3u',this)">上传 M3U</button>
+    <button class="tab" onclick="switchTab('m3u',this)">直播源</button>
   </div>
 
   <div class="panel active" id="panel-remote">
@@ -451,18 +509,44 @@ button.btn.accent small{color:#cfe6ff}
 
   <div class="panel" id="panel-m3u">
     <div class="card">
-      <h3>上传本地 M3U 播放列表</h3>
-      <p>直接从手机或电脑选择本地 <b>.m3u / .m3u8 / .m3u.gz</b> 文件上传至电视，上传后立即生效并持久保存（上限 12 MB）。</p>
-      <div class="badge-row" id="curM3uBox" style="display:none">
-        <span id="curM3uText"></span>
-        <button class="btn danger" style="padding:5px 10px;font-size:12px" onclick="deleteM3u()">清除</button>
+      <h3>多 M3U 源列表与策略</h3>
+      <p>可分别启用/停用、调整线路优先级，并随时切换分组方式与同名频道处理。</p>
+      <div class="policy">
+        <div class="pbox">
+          <div class="pl">频道分组</div>
+          <div class="seg">
+            <button type="button" id="gm0" onclick="setPolicy(0,null)">按内容融合</button>
+            <button type="button" id="gm1" onclick="setPolicy(1,null)">按来源隔离</button>
+          </div>
+        </div>
+        <div class="pbox">
+          <div class="pl">同名频道</div>
+          <div class="seg">
+            <button type="button" id="md1" onclick="setPolicy(null,true)">合并多线路</button>
+            <button type="button" id="md0" onclick="setPolicy(null,false)">独立显示</button>
+          </div>
+        </div>
       </div>
+      <div class="src-list" id="srcList"><div class="prog">正在加载直播源…</div></div>
+    </div>
+
+    <div class="card">
+      <h3>添加远程 M3U 链接</h3>
+      <input class="inp" id="urlName" placeholder="源名称（可选，如：谷豆单播）">
+      <textarea class="inp" id="urlInput" placeholder="支持多行粘贴，每行一个 http/https 链接"></textarea>
+      <button class="btn accent" style="width:100%;padding:11px" id="addUrlBtn" onclick="addUrls()">添加到电视</button>
+      <div class="msg" id="urlMsg"></div>
+    </div>
+
+    <div class="card">
+      <h3>上传本地 M3U 文件（支持多份）</h3>
+      <input class="inp" id="fileName" placeholder="源名称（可选，默认文件名）">
       <label class="file-box">
-        <input type="file" id="m3uFile" accept=".m3u,.m3u8,.txt,.gz,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain" onchange="onFilePick(this)">
-        <div style="font-size:14px;font-weight:600;color:#6eb5ff">点击选择本地 M3U 文件</div>
+        <input type="file" id="m3uFile" multiple accept=".m3u,.m3u8,.txt,.gz,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain" onchange="onFilePick(this)">
+        <div style="font-size:13.5px;font-weight:600;color:#6eb5ff">点击选择本地 M3U 文件（可多选）</div>
         <div class="file-name" id="pickName">未选择文件</div>
       </label>
-      <button class="btn accent" style="width:100%;padding:12px" id="uploadBtn" onclick="uploadM3u()">上传并加载到电视</button>
+      <button class="btn accent" style="width:100%;padding:11px" id="uploadBtn" onclick="uploadM3u()">上传并加载到电视</button>
       <div class="msg" id="uploadMsg"></div>
     </div>
   </div>
@@ -483,6 +567,7 @@ function switchTab(id, btn){
   btn.classList.add('active');
   document.getElementById('panel-'+id).classList.add('active');
   if(id==='channels') loadChannels();
+  if(id==='m3u') loadSources();
 }
 async function sendKey(k){
   if(navigator.vibrate) try{navigator.vibrate(12)}catch(e){}
@@ -507,13 +592,6 @@ async function refreshStatus(){
     document.getElementById('chNum').textContent = d.channelNumber || '--';
     document.getElementById('chName').textContent = d.channelName || '未播放频道';
     document.getElementById('progTitle').textContent = d.programTitle || (d.osd && d.osd!=='NONE' ? ('当前界面：'+d.osd) : '直播播放中');
-    const box = document.getElementById('curM3uBox');
-    if(d.uploadedM3uName){
-      box.style.display='flex';
-      document.getElementById('curM3uText').textContent='当前已上传：'+d.uploadedM3uName;
-    }else{
-      box.style.display='none';
-    }
   }catch(e){
     document.getElementById('dot').classList.add('off');
   }
@@ -533,7 +611,7 @@ function renderChannels(){
   const list = q ? allChannels.filter(c=>(c.name||'').toLowerCase().includes(q)||(c.group||'').toLowerCase().includes(q)||(c.number||'').includes(q)) : allChannels;
   const el = document.getElementById('chList');
   if(!list.length){el.innerHTML='<div class="prog">没有匹配的频道</div>';return;}
-  el.innerHTML = list.map(c=>'<button class="ch-item'+(c.tuned?' tuned':'')+'" onclick="tune(\''+c.id.replace(/'/g,"\\'")+'\')"><span class="num">'+(c.number||'-')+'</span><span class="cname">'+escHtml(c.name)+'</span>'+(c.group?'<span class="cgroup">'+escHtml(c.group)+'</span>':'')+'</button>').join('');
+  el.innerHTML = list.map(c=>'<button class="ch-item'+(c.tuned?' tuned':'')+'" onclick="tune(\''+c.id.replace(/'/g,"\\'")+'\')"><span class="num">'+(c.number||'-')+'</span><span class="cname">'+escHtml(c.name)+'</span>'+(c.routes>1?'<span class="cgroup">'+c.routes+'源</span>':'')+(c.group?'<span class="cgroup">'+escHtml(c.group)+'</span>':'')+'</button>').join('');
 }
 function escHtml(s){return (s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
 async function tune(id){
@@ -546,47 +624,111 @@ async function tune(id){
     }
   }catch(e){showToast('切台失败');}
 }
+function renderSources(d){
+  document.getElementById('gm0').className = d.groupMode===0?'on':'';
+  document.getElementById('gm1').className = d.groupMode===1?'on':'';
+  document.getElementById('md1').className = d.mergeDuplicates?'on':'';
+  document.getElementById('md0').className = !d.mergeDuplicates?'on':'';
+  const el=document.getElementById('srcList');
+  const list=d.sources||[];
+  if(!list.length){el.innerHTML='<div class="prog">尚未添加 M3U 直播源</div>';return;}
+  el.innerHTML=list.map((s,i)=>'<div class="src-item'+(s.enabled?'':' off')+'">'+
+    '<span class="tag '+(s.type===1?'file':'url')+'">'+(s.type===1?'本地':'链接')+'</span>'+
+    '<div class="src-meta"><div class="src-name">'+escHtml(s.name)+'</div><div class="src-sub">'+escHtml(s.type===1?s.fileName:s.url)+'</div></div>'+
+    '<div class="ops">'+
+    '<button type="button" class="op'+(s.enabled?' on':'')+'" onclick="toggleSrc(\''+escHtml(s.id)+'\')">'+(s.enabled?'开':'关')+'</button>'+
+    (i>0?'<button type="button" class="op" onclick="moveSrc(\''+escHtml(s.id)+'\',-1)">↑</button>':'')+
+    (i<list.length-1?'<button type="button" class="op" onclick="moveSrc(\''+escHtml(s.id)+'\',1)">↓</button>':'')+
+    '<button type="button" class="op del" onclick="delSrc(\''+escHtml(s.id)+'\',\''+escHtml(s.name)+'\')">删</button>'+
+    '</div></div>').join('');
+}
+async function loadSources(){
+  try{const r=await fetch('/api/m3u-sources');if(r.ok) renderSources(await r.json());}catch(e){}
+}
+async function postForm(url,obj){
+  const body=Object.keys(obj).filter(k=>obj[k]!==null&&obj[k]!==undefined).map(k=>encodeURIComponent(k)+'='+encodeURIComponent(obj[k])).join('&');
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
+  return {ok:r.ok,data:await r.json()};
+}
+async function setPolicy(gm,md){
+  const res=await postForm('/api/m3u-sources/settings',{groupMode:gm,mergeDuplicates:md});
+  if(res.ok&&res.data.ok){renderSources(res.data);showToast('策略已更新');setTimeout(refreshStatus,500);}
+}
+async function toggleSrc(id){
+  const res=await postForm('/api/m3u-sources/toggle',{id});
+  if(res.ok&&res.data.ok){renderSources(res.data);showToast('已更新源状态');setTimeout(refreshStatus,600);}
+}
+async function moveSrc(id,dir){
+  const res=await postForm('/api/m3u-sources/move',{id,dir});
+  if(res.ok&&res.data.ok){renderSources(res.data);showToast('已调整优先级');}
+}
+async function delSrc(id,name){
+  if(!confirm('确认删除直播源「'+name+'」吗？')) return;
+  const res=await postForm('/api/m3u-sources/delete',{id});
+  if(res.ok&&res.data.ok){renderSources(res.data);showToast('已删除');setTimeout(refreshStatus,600);}
+}
+async function addUrls(){
+  const name=document.getElementById('urlName').value.trim();
+  const url=document.getElementById('urlInput').value.trim();
+  const msg=document.getElementById('urlMsg'),btn=document.getElementById('addUrlBtn');
+  if(!url){msg.className='msg err';msg.textContent='请输入至少一个 M3U 链接';return;}
+  btn.disabled=true;msg.className='msg';msg.textContent='正在添加…';
+  try{
+    const res=await postForm('/api/m3u-sources/add-url',{name,url});
+    if(res.ok&&res.data.ok){
+      renderSources(res.data);
+      document.getElementById('urlName').value='';
+      document.getElementById('urlInput').value='';
+      msg.className='msg';msg.textContent='已添加 '+(res.data.added||1)+' 个源，电视正在加载';
+      showToast('已添加 M3U 源');
+      setTimeout(refreshStatus,800);
+    }else{
+      msg.className='msg err';msg.textContent=res.data.error||'添加失败';
+    }
+  }catch(e){msg.className='msg err';msg.textContent='网络请求失败';}
+  finally{btn.disabled=false;}
+}
 function onFilePick(inp){
-  const f = inp.files && inp.files[0];
-  document.getElementById('pickName').textContent = f ? (f.name + ' (' + (f.size/1024).toFixed(1) + ' KB)') : '未选择文件';
+  const fs = inp.files ? Array.from(inp.files) : [];
+  if(!fs.length){document.getElementById('pickName').textContent='未选择文件';return;}
+  document.getElementById('pickName').textContent = fs.length===1 ? (fs[0].name + ' (' + (fs[0].size/1024).toFixed(1) + ' KB)') : ('已选 '+fs.length+' 个文件');
 }
 async function uploadM3u(){
   const inp = document.getElementById('m3uFile');
   const msg = document.getElementById('uploadMsg');
   const btn = document.getElementById('uploadBtn');
-  const f = inp.files && inp.files[0];
-  if(!f){msg.className='msg err';msg.textContent='请先选择一个 .m3u 或 .m3u8 文件';return;}
+  const customName = document.getElementById('fileName').value.trim();
+  const files = inp.files ? Array.from(inp.files) : [];
+  if(!files.length){msg.className='msg err';msg.textContent='请先选择一个 .m3u 或 .m3u8 文件';return;}
   btn.disabled=true;btn.textContent='正在上传并解析…';msg.className='msg';msg.textContent='';
+  let okCount=0,totalCh=0,lastErr='';
   try{
-    const r = await fetch('/api/upload-m3u',{method:'POST',headers:{'X-File-Name':encodeURIComponent(f.name),'Content-Type':'application/octet-stream'},body:f});
-    const d = await r.json();
-    if(r.ok && d.ok){
+    for(const f of files){
+      const hdrs={'X-File-Name':encodeURIComponent(f.name),'Content-Type':'application/octet-stream'};
+      if(customName && files.length===1) hdrs['X-Source-Name']=encodeURIComponent(customName);
+      const r = await fetch('/api/upload-m3u',{method:'POST',headers:hdrs,body:f});
+      const d = await r.json();
+      if(r.ok && d.ok){okCount++;totalCh+=(d.channels||0);}
+      else{lastErr = d.error || '上传失败';}
+    }
+    if(okCount>0){
       msg.className='msg';
-      msg.textContent='上传成功：'+d.filename+'（解析 '+d.channels+' 个频道，电视正在加载）';
+      msg.textContent='上传成功 '+okCount+' 份（共 '+totalCh+' 个频道）'+(lastErr?('，部分失败：'+lastErr):'，电视正在加载');
       showToast('M3U 已发送到电视');
       inp.value='';
+      document.getElementById('fileName').value='';
       document.getElementById('pickName').textContent='未选择文件';
+      await loadSources();
       setTimeout(()=>{refreshStatus();loadChannels();}, 700);
     }else{
       msg.className='msg err';
-      msg.textContent=d.error || '上传失败';
+      msg.textContent=lastErr || '上传失败';
     }
   }catch(e){
     msg.className='msg err';msg.textContent='网络上传失败，请检查局域网连接';
   }finally{
     btn.disabled=false;btn.textContent='上传并加载到电视';
   }
-}
-async function deleteM3u(){
-  if(!confirm('确认清除电视上已上传的本地 M3U 文件吗？')) return;
-  try{
-    const r = await fetch('/api/delete-m3u',{method:'POST'});
-    if(r.ok){
-      showToast('已清除本地 M3U');
-      document.getElementById('uploadMsg').textContent='已清除本地 M3U 文件';
-      setTimeout(()=>{refreshStatus();loadChannels();}, 500);
-    }
-  }catch(e){showToast('操作失败');}
 }
 document.addEventListener('keydown', e=>{
   if(e.target && (e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA')) return;
