@@ -550,6 +550,9 @@ class MainActivity : ComponentActivity(), TvActions {
     // =========================================================================
 
     override fun setOsd(mode: OsdMode) {
+        if (mode == OsdMode.RECORDINGS && (!uiState.hasTvheadend || server == null)) {
+            return
+        }
         uiHandler.removeCallbacks(hideInfobarTask)
         val keepReminder = uiState.programAlert?.isReminder == true && mode == OsdMode.INFOBAR
         if (mode != OsdMode.NONE && !keepReminder) {
@@ -641,11 +644,16 @@ class MainActivity : ComponentActivity(), TvActions {
             uiState = uiState.copy(reminders = nextRem.toSet())
         }
 
+        val activeServer = server
+        if (!st.hasTvheadend || activeServer == null) {
+            showNotice(if (remind) "已预约开播提醒 ${program.title}" else "已取消预约 ${program.title}")
+            return
+        }
+
         val existingDvr = st.dvrEntryFor(program)
         val wantsRecord = record && st.canDvrRecord(program)
-        val activeServer = server
 
-        if (wantsRecord && existingDvr == null && activeServer != null) {
+        if (wantsRecord && existingDvr == null) {
             val label = if (remind) "已预约开播提醒并录制 ${program.title}" else "已提交服务端录制 ${program.title}"
             worker.execute {
                 try {
@@ -661,7 +669,7 @@ class MainActivity : ComponentActivity(), TvActions {
                     }
                 }
             }
-        } else if (!record && existingDvr != null && activeServer != null) {
+        } else if (!record && existingDvr != null) {
             worker.execute {
                 try {
                     activeServer.cancelDvrEntry(existingDvr.uuid)
@@ -688,7 +696,7 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun openRecordings() {
-        if (server == null) {
+        if (!uiState.hasTvheadend || server == null) {
             showNotice("录制回看需要连接 Tvheadend 服务器")
             return
         }
@@ -697,6 +705,7 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun refreshRecordings() {
+        if (!uiState.hasTvheadend) return
         val activeServer = server ?: return
         val req = ++dvrRequest
         uiState = uiState.copy(loadingDvr = true)
@@ -720,7 +729,7 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun playRecording(entry: Tvheadend.DvrEntry) {
-        if (server == null) return
+        if (!uiState.hasTvheadend || server == null) return
         if (!entry.finished && !entry.recording) {
             showNotice("该节目尚未开始录制")
             return
@@ -737,6 +746,7 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun cancelRecording(entry: Tvheadend.DvrEntry) {
+        if (!uiState.hasTvheadend) return
         val activeServer = server ?: return
         worker.execute {
             try {
@@ -1538,6 +1548,7 @@ class MainActivity : ComponentActivity(), TvActions {
                         tuned = selected,
                         playingRecording = null,
                         dvrEntries = if (source == null) emptyList() else uiState.dvrEntries,
+                        loadingDvr = if (source == null) false else uiState.loadingDvr,
                         ratioIndex = selectedRatio,
                         filter = TvUiState.FILTER_ALL,
                         guide = emptyMap(),
@@ -1708,6 +1719,7 @@ class MainActivity : ComponentActivity(), TvActions {
             .setUserAgent("TvH-TV/1.0")
             .setConnectTimeoutMs(8_000)
             .setReadTimeoutMs(12_000)
+            .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(stream.headers)
         val mediaSourceFactory = DefaultMediaSourceFactory(http, BroadcastVideo.createExtractorsFactory())
         val renderersFactory = BroadcastRenderersFactory(
@@ -1883,10 +1895,18 @@ class MainActivity : ComponentActivity(), TvActions {
             }
         })
 
-        exo.setMediaItem(MediaItem.fromUri(stream.url))
-        exo.prepare()
-        exo.play()
-        armBufferingWatchdog()
+        try {
+            exo.setMediaItem(MediaItem.fromUri(stream.url))
+            exo.prepare()
+            exo.play()
+            armBufferingWatchdog()
+        } catch (e: Exception) {
+            Log.e("TvH-TV", "Failed to prepare media source for ${stream.url}", e)
+            scheduleStreamRetryOrFail(
+                reason = "当前流协议或地址无法解析（${e.message ?: "不支持的流格式"}）",
+                allowRetry = false,
+            )
+        }
     }
 
     private fun armBufferingWatchdog() {

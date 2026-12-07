@@ -154,19 +154,25 @@ data class TvUiState(
     fun isReminded(program: Tvheadend.Program): Boolean =
         reminders.contains(reminderKey(program))
 
-    fun dvrEntryFor(program: Tvheadend.Program): Tvheadend.DvrEntry? =
-        dvrEntries.firstOrNull { entry ->
+    fun dvrEntryFor(program: Tvheadend.Program): Tvheadend.DvrEntry? {
+        if (!hasTvheadend) return null
+        return dvrEntries.firstOrNull { entry ->
             (entry.scheduled || entry.recording) && (
                 (entry.eventId.isNotEmpty() && entry.eventId == program.id)
                     || (entry.channelId == program.channelId && kotlin.math.abs(entry.start - program.start) <= 120L)
                 )
         }
+    }
 
     fun isDvrScheduled(program: Tvheadend.Program): Boolean =
         dvrEntryFor(program) != null
 
     fun canDvrRecord(program: Tvheadend.Program): Boolean =
-        hasTvheadend && !program.id.startsWith("xmltv_") && program.id.all { it.isDigit() }
+        hasTvheadend
+            && program.id.isNotEmpty()
+            && !program.channelId.startsWith("m3u_")
+            && !program.id.startsWith("xmltv_")
+            && program.id.all { it.isDigit() }
 
     fun categories(): List<Pair<String, String>> {
         val map = LinkedHashMap<String, String>()

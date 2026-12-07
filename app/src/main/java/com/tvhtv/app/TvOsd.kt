@@ -190,7 +190,7 @@ fun TvOsdOverlay(
 
         // 3b. Tvheadend DVR Recordings Playback Overlay
         AnimatedVisibility(
-            visible = state.osd == OsdMode.RECORDINGS,
+            visible = state.hasTvheadend && state.osd == OsdMode.RECORDINGS,
             enter = EpgEnter,
             exit = EpgExit,
             modifier = Modifier
@@ -1763,9 +1763,10 @@ private fun EpgInlineDetail(
         }
     }
 
-    val remindOnlyActive = isReminded && !isRecorded
-    val recordOnlyActive = isRecorded && !isReminded
-    val bothActive = isReminded && isRecorded
+    val effectiveRecorded = canRecord && isRecorded
+    val remindOnlyActive = isReminded && !effectiveRecorded
+    val recordOnlyActive = effectiveRecorded && !isReminded
+    val bothActive = isReminded && effectiveRecorded
 
     val descScroll = rememberScrollState()
     val descScope = rememberCoroutineScope()
@@ -1796,7 +1797,7 @@ private fun EpgInlineDetail(
                     .background(
                         when {
                             isAiring -> TvColors.ActiveBg
-                            isRecorded -> Color(0x2EF87171)
+                            effectiveRecorded -> Color(0x2EF87171)
                             isReminded -> Color(0x2EE8BE5A)
                             isUpcoming -> Color(0x225FA8F5)
                             else -> TvColors.PillBg
@@ -1808,7 +1809,7 @@ private fun EpgInlineDetail(
                     text = statusText,
                     color = when {
                         isAiring -> TvColors.Accent
-                        isRecorded -> TvColors.Error
+                        effectiveRecorded -> TvColors.Error
                         isReminded -> TvColors.Fav
                         isUpcoming -> TvColors.Accent
                         else -> TvColors.TextSub
@@ -1818,13 +1819,13 @@ private fun EpgInlineDetail(
                     maxLines = 1,
                 )
             }
-            if (isReminded || isRecorded) {
+            if (isReminded || effectiveRecorded) {
                 Spacer(Modifier.width(7.dp))
                 if (isReminded) {
                     TvGlyph("bell", TvColors.Fav, Modifier.size(13.dp))
                     Spacer(Modifier.width(4.dp))
                 }
-                if (isRecorded) {
+                if (effectiveRecorded) {
                     TvGlyph("record", TvColors.Error, Modifier.size(12.dp))
                 }
             }
@@ -1850,7 +1851,10 @@ private fun EpgInlineDetail(
         Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
         Spacer(Modifier.height(8.dp))
         Text(
-            text = program.description.ifBlank { "该节目暂无详细简介，可使用下方图标设置提醒或录制。" },
+            text = program.description.ifBlank {
+                if (canRecord) "该节目暂无详细简介，可使用下方图标设置提醒或录制。"
+                else "该节目暂无详细简介，可使用下方图标设置开播提醒。"
+            },
             color = if (program.description.isNotBlank()) TvColors.TextSub else TvColors.TextMuted,
             fontSize = 12.5.sp,
             lineHeight = 18.sp,
@@ -1898,11 +1902,11 @@ private fun EpgInlineDetail(
                 IconActionPill(
                     icon = "record",
                     secondIcon = null,
-                    text = if (isRecorded) "停止录制" else "立即录制",
-                    active = isRecorded,
+                    text = if (effectiveRecorded) "停止录制" else "立即录制",
+                    active = effectiveRecorded,
                     activeColor = TvColors.Error,
                     focusRequester = recordReq,
-                    onClick = { onSetAction(false, !isRecorded) },
+                    onClick = { onSetAction(false, !effectiveRecorded) },
                 )
             }
             CompactPill("返回", backReq, primary = !isUpcoming && isTunedChannel && !canRecord, onClick = onBack)
