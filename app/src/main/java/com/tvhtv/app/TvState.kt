@@ -75,6 +75,10 @@ data class TvUiState(
     val dvrEntries: List<Tvheadend.DvrEntry> = emptyList(),
     val loadingDvr: Boolean = false,
     val playingRecording: Tvheadend.DvrEntry? = null,
+    val recordingPosMs: Long = 0L,
+    val recordingDurMs: Long = 0L,
+    val recordingPaused: Boolean = false,
+    val recordingSeekDeltaMs: Long = 0L,
     val guide: Map<String, List<Tvheadend.Program>> = emptyMap(),
     val guideOffset: Int = 0,
     val loadingGuide: Boolean = false,
@@ -225,6 +229,7 @@ interface TvActions {
     fun openRecordings()
     fun refreshRecordings()
     fun playRecording(entry: Tvheadend.DvrEntry)
+    fun toggleRecordingPlayPause()
     fun cancelRecording(entry: Tvheadend.DvrEntry)
     fun stopRecordingPlayback()
     fun cycleRatio(delta: Int)

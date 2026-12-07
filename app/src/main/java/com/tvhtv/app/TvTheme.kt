@@ -288,6 +288,17 @@ fun TvGlyph(
                 path1.moveTo(a1.x, a1.y); path1.lineTo(a2.x, a2.y); path1.lineTo(a3.x, a3.y)
                 drawPath(path1, tint, style = stroke)
             }
+            "play" -> {
+                path1.reset()
+                val p1 = pt(7.5f, 5.2f); val p2 = pt(18.5f, 12f); val p3 = pt(7.5f, 18.8f)
+                path1.moveTo(p1.x, p1.y); path1.lineTo(p2.x, p2.y); path1.lineTo(p3.x, p3.y)
+                path1.close()
+                drawPath(path1, tint, style = Fill)
+            }
+            "pause" -> {
+                drawLine(tint, pt(8.5f, 5.5f), pt(8.5f, 18.5f), 2.6f * s, StrokeCap.Round)
+                drawLine(tint, pt(15.5f, 5.5f), pt(15.5f, 18.5f), 2.6f * s, StrokeCap.Round)
+            }
             "swap" -> {
                 drawLine(tint, pt(8f, 5f), pt(8f, 19f), stroke.width, StrokeCap.Round)
                 path1.reset()

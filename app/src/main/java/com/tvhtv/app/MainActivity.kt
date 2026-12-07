@@ -105,6 +105,14 @@ class MainActivity : ComponentActivity(), TvActions {
     private var guideUntilSec: Long = 0L
     private var digits: String = ""
     private var lastBackMs: Long = 0L
+    private var lastRecordingBackMs: Long = 0L
+    private var pendingRecordingResumeMs: Long = 0L
+    private var scrubActive: Boolean = false
+    private var scrubOriginMs: Long = 0L
+    private var scrubTargetMs: Long = 0L
+    private var scrubHoldSteps: Int = 0
+    private var lastScrubKeyMs: Long = 0L
+    private var lastScrubDir: Int = 0
     private var connectionRequest: Int = 0
     private var playbackRequest: Int = 0
     private var streamRetryAttempt: Int = 0
@@ -137,7 +145,20 @@ class MainActivity : ComponentActivity(), TvActions {
     private var uiState by mutableStateOf(TvUiState())
 
     private val hideInfobarTask = Runnable {
-        if (uiState.osd == OsdMode.INFOBAR) setOsd(OsdMode.NONE)
+        if (uiState.osd == OsdMode.INFOBAR && !scrubActive && !(uiState.playingRecording != null && uiState.recordingPaused)) {
+            setOsd(OsdMode.NONE)
+        }
+    }
+    private val commitScrubTask = Runnable { commitScrub() }
+    private val recordingProgressTask = object : Runnable {
+        override fun run() {
+            val rec = uiState.playingRecording
+            if (!resumed || isDestroyed || rec == null || uiState.osd != OsdMode.INFOBAR) return
+            if (!scrubActive) {
+                syncRecordingProgress()
+            }
+            uiHandler.postDelayed(this, 500L)
+        }
     }
     private val commitDigitsTask = Runnable { commitDigits() }
     private val hideBadgeTask = Runnable {
@@ -192,7 +213,7 @@ class MainActivity : ComponentActivity(), TvActions {
                                 channelNumber = ch.number,
                                 logoUrl = st.logoUrlFor(ch),
                                 current = p,
-                                next = st.nextProgram(ch.id, now),
+                                next = progs.firstOrNull { it.start >= p.end },
                                 isReminder = true,
                                 leadMinutes = minsBefore,
                                 triggeredAtMs = System.currentTimeMillis(),
@@ -424,6 +445,9 @@ class MainActivity : ComponentActivity(), TvActions {
         super.onPause()
         resumed = false
         uiHandler.removeCallbacks(tickerTask)
+        uiHandler.removeCallbacks(recordingProgressTask)
+        uiHandler.removeCallbacks(commitScrubTask)
+        scrubActive = false
         uiHandler.removeCallbacks(screenWakeRefreshTask)
         uiHandler.removeCallbacks(streamRetryTask)
         releasePlayer()
@@ -433,6 +457,9 @@ class MainActivity : ComponentActivity(), TvActions {
         super.onStop()
         resumed = false
         uiHandler.removeCallbacks(tickerTask)
+        uiHandler.removeCallbacks(recordingProgressTask)
+        uiHandler.removeCallbacks(commitScrubTask)
+        scrubActive = false
         uiHandler.removeCallbacks(screenWakeRefreshTask)
         uiHandler.removeCallbacks(streamRetryTask)
         stopLanConfigServer()
@@ -554,6 +581,7 @@ class MainActivity : ComponentActivity(), TvActions {
             return
         }
         uiHandler.removeCallbacks(hideInfobarTask)
+        uiHandler.removeCallbacks(recordingProgressTask)
         val keepReminder = uiState.programAlert?.isReminder == true && mode == OsdMode.INFOBAR
         if (mode != OsdMode.NONE && !keepReminder) {
             uiHandler.removeCallbacks(hideProgramAlertTask)
@@ -575,7 +603,15 @@ class MainActivity : ComponentActivity(), TvActions {
             uiState = uiState.copy(streamLoading = false, streamLoadingText = null)
             startLanConfigServer()
         } else if (mode == OsdMode.INFOBAR) {
-            uiHandler.postDelayed(hideInfobarTask, INFOBAR_TIMEOUT_MS)
+            if (uiState.playingRecording != null) {
+                if (!scrubActive) syncRecordingProgress()
+                uiHandler.postDelayed(recordingProgressTask, 500L)
+                if (!uiState.recordingPaused && !scrubActive) {
+                    uiHandler.postDelayed(hideInfobarTask, INFOBAR_TIMEOUT_MS)
+                }
+            } else {
+                uiHandler.postDelayed(hideInfobarTask, INFOBAR_TIMEOUT_MS)
+            }
         }
     }
 
@@ -588,6 +624,10 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     private fun tuneInternal(channel: Tvheadend.Channel, showInfobar: Boolean) {
+        pendingRecordingResumeMs = 0L
+        scrubActive = false
+        uiHandler.removeCallbacks(commitScrubTask)
+        uiHandler.removeCallbacks(recordingProgressTask)
         val prev = uiState.tuned
         val changed = prev?.id != channel.id || uiState.playingRecording != null
         if (prev != null && prev.id != channel.id) {
@@ -734,15 +774,33 @@ class MainActivity : ComponentActivity(), TvActions {
             showNotice("该节目尚未开始录制")
             return
         }
+        pendingRecordingResumeMs = 0L
+        scrubActive = false
+        lastRecordingBackMs = 0L
+        uiHandler.removeCallbacks(commitScrubTask)
+        val estDurMs = ((entry.stop - entry.start) * 1000L).coerceAtLeast(0L)
         uiState = uiState.copy(
             playingRecording = entry,
+            recordingPosMs = 0L,
+            recordingDurMs = estDurMs,
+            recordingPaused = false,
+            recordingSeekDeltaMs = 0L,
             streamMeta = "",
             audioOptions = emptyList(),
             subtitleOptions = emptyList(),
         )
-        setOsd(OsdMode.NONE)
+        setOsd(OsdMode.INFOBAR)
         startStream()
-        showNotice("正在播放录像：${entry.title}（←/→ 快进退 · 返回 回到直播）")
+    }
+
+    override fun toggleRecordingPlayPause() {
+        val exo = player ?: return
+        if (uiState.playingRecording == null) return
+        if (scrubActive) commitScrub()
+        val nextPlay = !exo.playWhenReady
+        exo.playWhenReady = nextPlay
+        uiState = uiState.copy(recordingPaused = !nextPlay)
+        setOsd(OsdMode.INFOBAR)
     }
 
     override fun cancelRecording(entry: Tvheadend.DvrEntry) {
@@ -769,12 +827,116 @@ class MainActivity : ComponentActivity(), TvActions {
 
     override fun stopRecordingPlayback() {
         if (uiState.playingRecording == null) return
-        uiState = uiState.copy(playingRecording = null)
+        pendingRecordingResumeMs = 0L
+        scrubActive = false
+        lastRecordingBackMs = 0L
+        uiHandler.removeCallbacks(commitScrubTask)
+        uiHandler.removeCallbacks(recordingProgressTask)
+        uiState = uiState.copy(
+            playingRecording = null,
+            recordingPosMs = 0L,
+            recordingDurMs = 0L,
+            recordingPaused = false,
+            recordingSeekDeltaMs = 0L,
+        )
         if (uiState.tuned != null) {
+            setOsd(OsdMode.INFOBAR)
             startStream()
             showNotice("已返回直播：${uiState.tuned?.name.orEmpty()}")
         } else {
             releasePlayer()
+        }
+    }
+
+    private fun resolveRecordingDurationMs(exo: ExoPlayer?, entry: Tvheadend.DvrEntry?): Long {
+        val exoDur = exo?.duration?.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
+        if (exoDur > 0L) return exoDur
+        val est = if (entry != null) ((entry.stop - entry.start) * 1000L).coerceAtLeast(0L) else 0L
+        return est.coerceAtLeast(uiState.recordingDurMs)
+    }
+
+    private fun syncRecordingProgress() {
+        val rec = uiState.playingRecording ?: return
+        val exo = player ?: return
+        val pos = exo.currentPosition.coerceAtLeast(0L)
+        val dur = resolveRecordingDurationMs(exo, rec)
+        val paused = !exo.playWhenReady
+        if (pos != uiState.recordingPosMs
+            || dur != uiState.recordingDurMs
+            || paused != uiState.recordingPaused
+            || uiState.recordingSeekDeltaMs != 0L
+        ) {
+            uiState = uiState.copy(
+                recordingPosMs = pos,
+                recordingDurMs = dur,
+                recordingPaused = paused,
+                recordingSeekDeltaMs = 0L,
+            )
+        }
+    }
+
+    private fun stepRecordingScrub(dir: Int, repeatCount: Int) {
+        val rec = uiState.playingRecording ?: return
+        val exo = player ?: return
+        val now = System.currentTimeMillis()
+        val dur = resolveRecordingDurationMs(exo, rec)
+        if (!scrubActive) {
+            scrubActive = true
+            scrubOriginMs = exo.currentPosition.coerceAtLeast(0L)
+            scrubTargetMs = scrubOriginMs
+            scrubHoldSteps = 0
+        } else if (repeatCount > 0 || (now - lastScrubKeyMs < 480L && dir == lastScrubDir)) {
+            scrubHoldSteps++
+        } else {
+            scrubHoldSteps = 0
+        }
+        lastScrubKeyMs = now
+        lastScrubDir = dir
+
+        val stepMs = when {
+            scrubHoldSteps == 0 -> 10_000L
+            scrubHoldSteps <= 4 -> 15_000L
+            scrubHoldSteps <= 11 -> 30_000L
+            scrubHoldSteps <= 20 -> 60_000L
+            else -> 120_000L
+        }
+        val rawNext = scrubTargetMs + dir * stepMs
+        scrubTargetMs = if (dur > 0L) rawNext.coerceIn(0L, dur) else rawNext.coerceAtLeast(0L)
+
+        uiHandler.removeCallbacks(hideInfobarTask)
+        uiHandler.removeCallbacks(commitScrubTask)
+        val needsOpen = uiState.osd != OsdMode.INFOBAR
+        uiState = uiState.copy(
+            osd = OsdMode.INFOBAR,
+            recordingPosMs = scrubTargetMs,
+            recordingDurMs = dur,
+            recordingSeekDeltaMs = scrubTargetMs - scrubOriginMs,
+            clockEpochSec = epochSec(),
+        )
+        if (needsOpen) {
+            uiHandler.removeCallbacks(recordingProgressTask)
+            uiHandler.postDelayed(recordingProgressTask, 500L)
+        }
+        uiHandler.postDelayed(commitScrubTask, 420L)
+    }
+
+    private fun commitScrub() {
+        if (!scrubActive) return
+        uiHandler.removeCallbacks(commitScrubTask)
+        val target = scrubTargetMs
+        scrubActive = false
+        scrubHoldSteps = 0
+        val exo = player
+        if (exo != null && uiState.playingRecording != null) {
+            exo.seekTo(target)
+        }
+        uiState = uiState.copy(
+            recordingPosMs = target,
+            recordingSeekDeltaMs = 0L,
+        )
+        if (uiState.osd == OsdMode.INFOBAR && !uiState.recordingPaused) {
+            uiHandler.removeCallbacks(hideInfobarTask)
+            uiHandler.postDelayed(hideInfobarTask, INFOBAR_TIMEOUT_MS)
         }
     }
 
@@ -1813,6 +1975,14 @@ class MainActivity : ComponentActivity(), TvActions {
                             statusMessage = null,
                             statusRetry = false,
                         )
+                        if (uiState.playingRecording != null) {
+                            val resumeAt = pendingRecordingResumeMs
+                            if (resumeAt > 2_000L) {
+                                pendingRecordingResumeMs = 0L
+                                exo.seekTo(resumeAt)
+                            }
+                            syncRecordingProgress()
+                        }
                         updateVideoFormatState(exo, channelId, exo.videoSize.height, activeHdrMode)
                     }
                     Player.STATE_BUFFERING -> {
@@ -1832,7 +2002,7 @@ class MainActivity : ComponentActivity(), TvActions {
                     Player.STATE_ENDED -> {
                         uiHandler.removeCallbacks(bufferingWatchdogTask)
                         if (uiState.playingRecording != null) {
-                            showNotice("录像播放完毕")
+                            showNotice("录像播放完毕，已自动返回直播")
                             stopRecordingPlayback()
                         } else {
                             scheduleStreamRetryOrFail("直播流已中断，多次重连仍未恢复", allowRetry = true)
@@ -2002,6 +2172,10 @@ class MainActivity : ComponentActivity(), TvActions {
         lastRawCues = emptyList()
         subtitleOverlay?.setCues(emptyList())
         val exo = player ?: return
+        if (uiState.playingRecording != null) {
+            val pos = if (scrubActive) scrubTargetMs else exo.currentPosition
+            if (pos > 2_000L) pendingRecordingResumeMs = pos
+        }
         player = null
         // Release ExoPlayer before clearing PlayerView to avoid Amlogic MediaCodec.setOutputSurface crash
         exo.release()
@@ -2257,7 +2431,15 @@ class MainActivity : ComponentActivity(), TvActions {
             st.osd == OsdMode.EPG && st.epgDetail != null -> showEpgDetail(null)
             st.osd == OsdMode.CONNECT -> cancelConnection()
             st.osd != OsdMode.NONE -> setOsd(OsdMode.NONE)
-            st.playingRecording != null -> stopRecordingPlayback()
+            st.playingRecording != null -> {
+                val now = System.currentTimeMillis()
+                if (now - lastRecordingBackMs < EXIT_CONFIRM_MS) {
+                    stopRecordingPlayback()
+                } else {
+                    lastRecordingBackMs = now
+                    showBadge("再按一次返回回到直播", EXIT_CONFIRM_MS)
+                }
+            }
             st.programAlert != null -> {
                 uiHandler.removeCallbacks(hideProgramAlertTask)
                 uiState = st.copy(programAlert = null)
@@ -2287,8 +2469,15 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     private fun handleRemoteKey(event: KeyEvent): Boolean {
-        if (event.action != KeyEvent.ACTION_DOWN) return false
         val code = event.keyCode
+        if (event.action == KeyEvent.ACTION_UP) {
+            if (scrubActive && (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                commitScrub()
+                return true
+            }
+            return false
+        }
+        if (event.action != KeyEvent.ACTION_DOWN) return false
 
         if (code == KeyEvent.KEYCODE_ESCAPE) {
             if (event.repeatCount == 0) handleBack()
@@ -2389,33 +2578,27 @@ class MainActivity : ComponentActivity(), TvActions {
                 return true
             }
 
-            // DVR recording playback transport controls (seek ±15s, pause/resume)
+            // DVR recording playback transport controls (progressive scrub, pause/resume, OSD toggle)
             if (uiState.playingRecording != null) {
-                val exo = player
                 when (code) {
                     KeyEvent.KEYCODE_DPAD_CENTER,
                     KeyEvent.KEYCODE_ENTER,
                     KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                        if (exo != null) {
-                            exo.playWhenReady = !exo.playWhenReady
-                            showNotice(if (exo.playWhenReady) "继续播放录像" else "录像已暂停")
-                        }
+                        if (event.repeatCount == 0) toggleRecordingPlayPause()
                         return true
                     }
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
-                        if (exo != null) {
-                            val target = (exo.currentPosition - 15_000L).coerceAtLeast(0L)
-                            exo.seekTo(target)
-                            showNotice("快退 15 秒 · ${formatMediaPos(target)} / ${formatMediaPos(exo.duration)}")
-                        }
+                        stepRecordingScrub(dir = -1, repeatCount = event.repeatCount)
                         return true
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                        if (exo != null) {
-                            val dur = exo.duration.coerceAtLeast(0L)
-                            val target = if (dur > 0L) (exo.currentPosition + 15_000L).coerceAtMost(dur) else exo.currentPosition + 15_000L
-                            exo.seekTo(target)
-                            showNotice("快进 15 秒 · ${formatMediaPos(target)} / ${formatMediaPos(dur)}")
+                        stepRecordingScrub(dir = 1, repeatCount = event.repeatCount)
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP,
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (event.repeatCount == 0) {
+                            setOsd(if (uiState.osd == OsdMode.INFOBAR) OsdMode.NONE else OsdMode.INFOBAR)
                         }
                         return true
                     }

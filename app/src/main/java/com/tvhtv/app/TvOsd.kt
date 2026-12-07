@@ -16,6 +16,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,6 +35,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -154,14 +156,19 @@ fun TvOsdOverlay(
     Box(modifier = Modifier.fillMaxSize()) {
         // 1. Enigma2 Bottom Floating Infobar (~14% height, never blocks center video)
         AnimatedVisibility(
-            visible = state.osd == OsdMode.INFOBAR && state.tuned != null,
+            visible = state.osd == OsdMode.INFOBAR && (state.playingRecording != null || state.tuned != null),
             enter = InfobarEnter,
             exit = InfobarExit,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 24.dp, vertical = 18.dp),
         ) {
-            state.tuned?.let { InfobarOsd(state = state, channel = it) }
+            val rec = state.playingRecording
+            if (rec != null) {
+                RecordingInfobarOsd(state = state, entry = rec)
+            } else {
+                state.tuned?.let { InfobarOsd(state = state, channel = it) }
+            }
         }
 
         // 2. DIYP-Style Left Floating 2-Column Channel Drawer (~38% width, right 60%+ unobstructed)
@@ -664,6 +671,298 @@ private fun InfobarOsd(
             Text(
                 text = if (isFav) "★ $dateText" else dateText,
                 color = if (isFav) TvColors.Fav else TvColors.TextMuted,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+private fun formatDurationClock(ms: Long): String {
+    val totalSec = (ms.coerceAtLeast(0L)) / 1000L
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val s = totalSec % 60L
+    return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    else String.format(Locale.US, "%02d:%02d", m, s)
+}
+
+@Composable
+private fun RecordingInfobarOsd(
+    state: TvUiState,
+    entry: Tvheadend.DvrEntry,
+) {
+    val now = state.clockEpochSec
+    val posMs = state.recordingPosMs.coerceAtLeast(0L)
+    val durMs = state.recordingDurMs.coerceAtLeast(0L)
+    val progress = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val remainingMs = if (durMs > posMs) durMs - posMs else 0L
+    val seekDeltaMs = state.recordingSeekDeltaMs
+    val isScrubbing = seekDeltaMs != 0L
+    val isPaused = state.recordingPaused
+
+    val selectedAudio = remember(state.audioOptions) { state.audioOptions.firstOrNull { it.selected } }
+    val selectedSub = remember(state.subtitleOptions) {
+        state.subtitleOptions.firstOrNull { it.selected && it.group != null }
+    }
+    val hasSubs = remember(state.subtitleOptions) { state.subtitleOptions.any { it.group != null } }
+    val audioSpec = remember(selectedAudio?.label) {
+        val raw = selectedAudio?.label.orEmpty()
+        val tokens = raw.split(' ').filter { it.isNotBlank() }
+        val codecIdx = tokens.indexOfFirst {
+            it == "AC3" || it == "EAC3" || it == "AAC" || it == "MP2" || it == "DTS" || it == "OPUS" || it == "FLAC"
+        }
+        if (codecIdx >= 0) tokens.drop(codecIdx).joinToString(" ") else ""
+    }
+    val subBadge = remember(hasSubs, selectedSub?.label) {
+        when {
+            selectedSub != null -> selectedSub.label
+            hasSubs -> "字幕关"
+            else -> ""
+        }
+    }
+    val techBadges = remember(state.streamMeta, audioSpec, subBadge) {
+        buildList(5) {
+            if (state.streamMeta.isNotEmpty()) {
+                for (part in state.streamMeta.split(" · ")) {
+                    if (part.isNotBlank()) add(part)
+                }
+            }
+            if (audioSpec.isNotEmpty()) add(audioSpec)
+            if (subBadge.isNotEmpty()) add(subBadge)
+        }
+    }
+    val channelObj = remember(state.channels, entry.channelId) {
+        state.channels.firstOrNull { it.id == entry.channelId }
+    }
+    val logoUrl = state.logoUrlFor(channelObj)
+    val clockText = remember(now / 60L) { formatClock(now) }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(92.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+    ) {
+        // Left: Play/Pause Status + DVR Tag + Channel Logo/Name + Video/Audio/Sub Tech Badges
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.widthIn(min = 164.dp, max = 356.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(17.dp))
+                    .background(if (isPaused) Color(0x33E8BE5A) else TvColors.ActiveBg)
+                    .border(0.8.dp, if (isPaused) TvColors.Fav else TvColors.Accent, RoundedCornerShape(17.dp)),
+            ) {
+                TvGlyph(
+                    name = if (isPaused) "play" else "pause",
+                    tint = if (isPaused) TvColors.Fav else TvColors.Accent,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.widthIn(max = 290.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .clip(TvShapes.Track)
+                            .background(if (isPaused) Color(0x2EE8BE5A) else Color(0x2EF87171))
+                            .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                    ) {
+                        Text(
+                            text = if (isPaused) "已暂停" else "回放",
+                            color = if (isPaused) TvColors.Fav else TvColors.Error,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    if (logoUrl.isNotEmpty()) {
+                        ChannelLogoImage(
+                            url = logoUrl,
+                            slotWidth = 28.dp,
+                            slotHeight = 17.dp,
+                            trailingSpace = 5.dp,
+                        )
+                    }
+                    Text(
+                        text = entry.channelName.ifEmpty { "录制回看" },
+                        color = TvColors.Text,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (techBadges.isNotEmpty()) {
+                    Spacer(Modifier.height(5.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        techBadges.take(4).forEachIndexed { idx, badge ->
+                            val isRes = idx == 0
+                            val isSub = badge == subBadge && subBadge.isNotEmpty()
+                            val bg = when {
+                                isRes -> Color(0x285FA8F5)
+                                isSub && selectedSub != null -> Color(0x26E8BE5A)
+                                else -> TvColors.PillBg
+                            }
+                            val fg = when {
+                                isRes -> TvColors.Accent
+                                isSub && selectedSub != null -> TvColors.Fav
+                                else -> TvColors.TextSub
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(TvShapes.Track)
+                                    .background(bg)
+                                    .border(0.6.dp, TvColors.Edge, TvShapes.Track)
+                                    .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
+                            ) {
+                                Text(
+                                    text = badge,
+                                    color = fg,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = if (isRes) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HairlineVertical(height = 48.dp, horizontalPadding = 16.dp)
+
+        // Center: Recording Title + Scrub Delta + Smooth Seekbar + Time Readout + Controls Legend
+        Column(
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.weight(1f),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = entry.title,
+                    color = TvColors.Text,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isScrubbing) {
+                    Spacer(Modifier.width(8.dp))
+                    val sign = if (seekDeltaMs > 0L) "+" else "-"
+                    val deltaLabel = (if (seekDeltaMs > 0L) "快进 " else "快退 ") + sign + formatDurationClock(kotlin.math.abs(seekDeltaMs))
+                    Box(
+                        modifier = Modifier
+                            .clip(TvShapes.Track)
+                            .background(if (seekDeltaMs > 0L) Color(0x335FA8F5) else Color(0x33E8BE5A))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = deltaLabel,
+                            color = if (seekDeltaMs > 0L) TvColors.Accent else TvColors.Fav,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = if (durMs > 0L) "${formatDurationClock(posMs)} / ${formatDurationClock(durMs)}" else formatDurationClock(posMs),
+                    color = if (isScrubbing) TvColors.Text else TvColors.TextSub,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+
+            Spacer(Modifier.height(7.dp))
+
+            // Tactile seek progress bar with circular thumb
+            BoxWithConstraints(
+                contentAlignment = Alignment.CenterStart,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(12.dp),
+            ) {
+                val trackColor = TvColors.Track
+                val fillColor = when {
+                    isScrubbing && seekDeltaMs < 0L -> TvColors.Fav
+                    isPaused -> TvColors.Fav
+                    else -> TvColors.Accent
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(trackColor),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(progress)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(fillColor),
+                    )
+                }
+                val thumbSize = if (isScrubbing) 11.dp else 9.dp
+                val maxOffset = (maxWidth - thumbSize).coerceAtLeast(0.dp)
+                Box(
+                    modifier = Modifier
+                        .padding(start = maxOffset * progress)
+                        .size(thumbSize)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(TvColors.Text)
+                        .border(1.5.dp, fillColor, RoundedCornerShape(6.dp)),
+                )
+            }
+
+            Spacer(Modifier.height(5.dp))
+
+            Text(
+                text = "OK 暂停/继续   ·   ←/→ 拉动进度（长按加速）   ·   菜单 音轨/字幕/画幅   ·   连按两次返回回直播",
+                color = TvColors.TextMuted,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        HairlineVertical(height = 48.dp, horizontalPadding = 16.dp)
+
+        // Right: Wall Clock + Remaining Duration
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.widthIn(min = 90.dp),
+        ) {
+            Text(
+                text = clockText,
+                color = TvColors.Text,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = if (durMs > 0L) "剩余 ${formatDurationClock(remainingMs)}" else "录像回放",
+                color = if (isPaused) TvColors.Fav else TvColors.TextMuted,
                 fontSize = 10.5.sp,
                 maxLines = 1,
             )
@@ -2198,15 +2497,16 @@ private fun RightMenuOsd(
                 .padding(horizontal = 8.dp),
         ) {
             Text(
-                text = "菜单",
+                text = if (state.playingRecording != null) "回放菜单" else "菜单",
                 color = TvColors.Text,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.weight(1f),
             )
-            if (state.serverHost.isNotEmpty()) {
+            val headerTag = state.playingRecording?.channelName?.ifEmpty { state.serverHost } ?: state.serverHost
+            if (headerTag.isNotEmpty()) {
                 Text(
-                    text = state.serverHost,
+                    text = headerTag,
                     color = TvColors.TextMuted,
                     fontSize = 10.sp,
                     maxLines = 1,
@@ -2227,46 +2527,84 @@ private fun RightMenuOsd(
             verticalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier.verticalScroll(rememberScrollState()),
         ) {
-            MenuRow(
-                icon = "list",
-                label = "频道列表",
-                modifier = Modifier.focusRequester(firstReq),
-                onClick = { actions.setOsd(OsdMode.CHANNELS) },
-            )
-            MenuRow(
-                icon = "guide",
-                label = "电子节目单",
-                onClick = { actions.openEpg(null) },
-            )
-            if (state.hasTvheadend) {
-                val playableCount = remember(state.dvrEntries) {
-                    state.dvrEntries.count { it.finished || it.recording }
+            val isRecordingMode = state.playingRecording != null
+            if (isRecordingMode) {
+                MenuRow(
+                    icon = if (state.recordingPaused) "play" else "pause",
+                    label = if (state.recordingPaused) "继续播放录像" else "暂停播放录像",
+                    value = "OK 键",
+                    valueColor = TvColors.Accent,
+                    modifier = Modifier.focusRequester(firstReq),
+                    onClick = actions::toggleRecordingPlayPause,
+                )
+                MenuRow(
+                    icon = "recall",
+                    label = "返回直播",
+                    value = state.tuned?.name,
+                    valueColor = TvColors.Accent,
+                    onClick = actions::stopRecordingPlayback,
+                )
+                MenuRow(
+                    icon = "info",
+                    label = "回放进度条",
+                    value = "↑/↓ 键",
+                    valueColor = TvColors.TextMuted,
+                    onClick = { actions.setOsd(OsdMode.INFOBAR) },
+                )
+                if (state.hasTvheadend) {
+                    val playableCount = remember(state.dvrEntries) {
+                        state.dvrEntries.count { it.finished || it.recording }
+                    }
+                    MenuRow(
+                        icon = "dvr",
+                        label = "切换其他录像",
+                        value = if (playableCount > 0) "$playableCount 条" else null,
+                        valueColor = TvColors.Accent,
+                        onClick = actions::openRecordings,
+                    )
+                }
+            } else {
+                MenuRow(
+                    icon = "list",
+                    label = "频道列表",
+                    modifier = Modifier.focusRequester(firstReq),
+                    onClick = { actions.setOsd(OsdMode.CHANNELS) },
+                )
+                MenuRow(
+                    icon = "guide",
+                    label = "电子节目单",
+                    onClick = { actions.openEpg(null) },
+                )
+                if (state.hasTvheadend) {
+                    val playableCount = remember(state.dvrEntries) {
+                        state.dvrEntries.count { it.finished || it.recording }
+                    }
+                    MenuRow(
+                        icon = "dvr",
+                        label = "录制回看",
+                        value = if (playableCount > 0) "$playableCount 条" else null,
+                        valueColor = TvColors.Accent,
+                        onClick = actions::openRecordings,
+                    )
                 }
                 MenuRow(
-                    icon = "dvr",
-                    label = "录制回看",
-                    value = if (playableCount > 0) "$playableCount 条" else null,
-                    valueColor = TvColors.Accent,
-                    onClick = actions::openRecordings,
+                    icon = "info",
+                    label = "当前节目信息",
+                    value = "键",
+                    valueIcon = "arrow-left",
+                    valueColor = TvColors.TextMuted,
+                    onClick = { actions.setOsd(OsdMode.INFOBAR) },
                 )
-            }
-            MenuRow(
-                icon = "info",
-                label = "当前节目信息",
-                value = "键",
-                valueIcon = "arrow-left",
-                valueColor = TvColors.TextMuted,
-                onClick = { actions.setOsd(OsdMode.INFOBAR) },
-            )
-            state.tuned?.let { ch ->
-                val fav = state.isFavorite(ch)
-                MenuRow(
-                    icon = if (fav) "star-filled" else "star",
-                    label = "收藏当前频道",
-                    value = if (fav) "已收藏" else "未收藏",
-                    valueColor = if (fav) TvColors.Fav else TvColors.TextMuted,
-                    onClick = { actions.toggleFavorite(ch) },
-                )
+                state.tuned?.let { ch ->
+                    val fav = state.isFavorite(ch)
+                    MenuRow(
+                        icon = if (fav) "star-filled" else "star",
+                        label = "收藏当前频道",
+                        value = if (fav) "已收藏" else "未收藏",
+                        valueColor = if (fav) TvColors.Fav else TvColors.TextMuted,
+                        onClick = { actions.toggleFavorite(ch) },
+                    )
+                }
             }
             MenuRow(
                 icon = "ratio",
