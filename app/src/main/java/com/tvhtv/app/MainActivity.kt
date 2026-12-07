@@ -184,6 +184,7 @@ class MainActivity : ComponentActivity(), TvActions {
                                 channelId = ch.id,
                                 channelName = ch.name,
                                 channelNumber = ch.number,
+                                logoUrl = st.logoUrlFor(ch),
                                 current = p,
                                 next = st.nextProgram(ch.id, now),
                                 isReminder = true,
@@ -223,6 +224,7 @@ class MainActivity : ComponentActivity(), TvActions {
                                 channelId = tuned.id,
                                 channelName = tuned.name,
                                 channelNumber = tuned.number,
+                                logoUrl = st.logoUrlFor(tuned),
                                 current = curProg,
                                 next = nextProg,
                             ),
@@ -272,6 +274,7 @@ class MainActivity : ComponentActivity(), TvActions {
         val savedBackRecall = prefs.getBoolean("back_recall_enabled", true)
         val savedReminderLead = prefs.getInt("reminder_lead_min", 1)
             .let { if (it in TvUiState.REMINDER_LEAD_OPTIONS) it else 1 }
+        val savedShowLogos = prefs.getBoolean("show_logos", true)
         subtitlesEnabled = prefs.getBoolean("subtitles_enabled", true)
         interlacedChannelKeys.clear()
         interlacedChannelKeys.addAll(prefs.getStringSet("interlaced_channels", emptySet()).orEmpty())
@@ -304,6 +307,7 @@ class MainActivity : ComponentActivity(), TvActions {
             zapDirection = savedZapDirection,
             backRecallEnabled = savedBackRecall,
             reminderLeadMin = savedReminderLead,
+            showLogos = savedShowLogos,
             favorites = savedFavs,
             reminders = savedReminders,
             appVersion = appVersion,
@@ -908,6 +912,13 @@ class MainActivity : ComponentActivity(), TvActions {
         showNotice("预约提前提醒：${TvUiState.reminderLeadLabel(next)}")
     }
 
+    override fun toggleShowLogos() {
+        val next = !uiState.showLogos
+        prefs.edit().putBoolean("show_logos", next).apply()
+        uiState = uiState.copy(showLogos = next)
+        showNotice(if (next) "频道台标：已开启" else "频道台标：已关闭")
+    }
+
     override fun resyncServer() {
         val cfg = config
         val m3u = uiState.savedM3uUrl
@@ -1220,6 +1231,7 @@ class MainActivity : ComponentActivity(), TvActions {
                     releasePlayer()
                     config = candidate
                     server = source
+                    ChannelLogoLoader.setTvheadend(source)
                     previousChannel = null
                     val selected = combined.firstOrNull { it.id == preferredId } ?: combined.firstOrNull()
 
@@ -1259,6 +1271,7 @@ class MainActivity : ComponentActivity(), TvActions {
                         savedM3uUrl = m3uUrl,
                         savedXmltvUrl = xmltvUrl,
                         channels = combined,
+                        channelLogos = emptyMap(),
                         tuned = selected,
                         playingRecording = null,
                         dvrEntries = if (source == null) emptyList() else uiState.dvrEntries,
@@ -1756,10 +1769,12 @@ class MainActivity : ComponentActivity(), TvActions {
                 }
 
                 // Supplement missing channels/days with external XMLTV (.xml / .xml.gz)
+                var xmlLogos: Map<String, String> = emptyMap()
                 if (xmltvUrl.isNotEmpty()) {
-                    val xmlPrograms = ExternalSources.fetchXmltvGuide(xmltvUrl, stations, fetchStart, fetchEnd)
+                    val xmlResult = ExternalSources.fetchXmltvGuide(xmltvUrl, stations, fetchStart, fetchEnd)
+                    xmlLogos = xmlResult.channelLogos
                     val nativeCovered = indexed.keys.toSet()
-                    for (p in xmlPrograms) {
+                    for (p in xmlResult.programs) {
                         if (p.channelId !in nativeCovered) {
                             indexed.getOrPut(p.channelId) { ArrayList() }.add(p)
                         }
@@ -1775,10 +1790,16 @@ class MainActivity : ComponentActivity(), TvActions {
                 uiHandler.post {
                     if (req != guideRequest || isDestroyed) return@post
                     guideUntilSec = epochSec() + 900L
+                    val mergedLogos = if (xmlLogos.isNotEmpty()) {
+                        if (uiState.channelLogos.isEmpty()) xmlLogos else uiState.channelLogos + xmlLogos
+                    } else {
+                        uiState.channelLogos
+                    }
                     uiState = uiState.copy(
                         loadingGuide = false,
                         guideError = null,
                         guide = indexed,
+                        channelLogos = mergedLogos,
                         clockEpochSec = epochSec(),
                     )
                 }

@@ -26,6 +26,11 @@ object ExternalSources {
     private const val MAX_REDIRECTS = 5
     private const val MAX_M3U_LINES = 60_000
 
+    data class XmltvResult(
+        val programs: List<Tvheadend.Program>,
+        val channelLogos: Map<String, String>,
+    )
+
     private val ATTR_REGEX = Regex("""([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"""")
 
     private val TRAD_TO_SIMP = mapOf(
@@ -64,6 +69,7 @@ object ExternalSources {
                 var pendingTvgId = ""
                 var pendingNumber = ""
                 var pendingGroup = ""
+                var pendingLogo = ""
                 var autoNum = startNumber
                 var linesRead = 0
 
@@ -76,6 +82,7 @@ object ExternalSources {
                         pendingTvgId = ""
                         pendingNumber = ""
                         pendingGroup = ""
+                        pendingLogo = ""
                         val comma = line.lastIndexOf(',')
                         val header = if (comma >= 0) line.substring(0, comma) else line
                         pendingName = if (comma >= 0) line.substring(comma + 1).trim() else ""
@@ -87,6 +94,12 @@ object ExternalSources {
                                 "tvg-name" -> if (pendingName.isEmpty()) pendingName = v
                                 "tvg-chno", "channel-number" -> pendingNumber = v
                                 "group-title" -> pendingGroup = v
+                                "tvg-logo", "logo" -> {
+                                    val lv = v.lowercase(Locale.ROOT)
+                                    if (lv.startsWith("http://") || lv.startsWith("https://")) {
+                                        pendingLogo = v
+                                    }
+                                }
                             }
                         }
                     } else if (!line.startsWith("#")) {
@@ -106,6 +119,7 @@ object ExternalSources {
                                         listOf(tag),
                                         line,
                                         pendingTvgId,
+                                        pendingLogo,
                                     ),
                                 )
                             }
@@ -114,6 +128,7 @@ object ExternalSources {
                         pendingTvgId = ""
                         pendingNumber = ""
                         pendingGroup = ""
+                        pendingLogo = ""
                     }
                 }
                 return result
@@ -128,9 +143,11 @@ object ExternalSources {
         channels: List<Tvheadend.Channel>,
         startEpochSec: Long,
         endEpochSec: Long,
-    ): List<Tvheadend.Program> {
+    ): XmltvResult {
         val url = normalizeUrl(rawUrl)
-        if (url.isEmpty() || channels.isEmpty() || startEpochSec >= endEpochSec) return emptyList()
+        if (url.isEmpty() || channels.isEmpty() || startEpochSec >= endEpochSec) {
+            return XmltvResult(emptyList(), emptyMap())
+        }
 
         // Build fast lookup tables from exact tvgId, exact lowercase name, and normalized name
         val byTvgId = HashMap<String, MutableList<String>>(channels.size * 2)
@@ -156,6 +173,7 @@ object ExternalSources {
         }
 
         val xmlChanToAppChans = HashMap<String, LinkedHashSet<String>>()
+        val channelLogos = HashMap<String, String>()
         val programs = ArrayList<Tvheadend.Program>(1024)
         val seenKeys = HashSet<String>()
 
@@ -182,6 +200,7 @@ object ExternalSources {
 
                 var event = parser.eventType
                 var curXmlChanId: String? = null
+                var curXmlIcon = ""
                 var curProgChan: String? = null
                 var curProgStart = Long.MIN_VALUE
                 var curProgStop = Long.MIN_VALUE
@@ -194,6 +213,7 @@ object ExternalSources {
                             when (parser.name) {
                                 "channel" -> {
                                     curXmlChanId = parser.getAttributeValue(null, "id")?.trim()
+                                    curXmlIcon = ""
                                     if (!curXmlChanId.isNullOrEmpty()) {
                                         matchXmlId(curXmlChanId, curXmlChanId)
                                     }
@@ -202,6 +222,15 @@ object ExternalSources {
                                     val xmlId = curXmlChanId
                                     if (!xmlId.isNullOrEmpty()) {
                                         matchXmlId(xmlId, safeNextText(parser))
+                                    }
+                                }
+                                "icon" -> {
+                                    if (!curXmlChanId.isNullOrEmpty() && curXmlIcon.isEmpty()) {
+                                        val src = parser.getAttributeValue(null, "src")?.trim().orEmpty()
+                                        val lowerSrc = src.lowercase(Locale.ROOT)
+                                        if (lowerSrc.startsWith("http://") || lowerSrc.startsWith("https://")) {
+                                            curXmlIcon = src
+                                        }
                                     }
                                 }
                                 "programme" -> {
@@ -246,7 +275,18 @@ object ExternalSources {
                         }
                         XmlPullParser.END_TAG -> {
                             when (parser.name) {
-                                "channel" -> curXmlChanId = null
+                                "channel" -> {
+                                    val xmlId = curXmlChanId
+                                    if (!xmlId.isNullOrEmpty() && curXmlIcon.isNotEmpty()) {
+                                        xmlChanToAppChans[xmlId]?.forEach { appChId ->
+                                            if (!channelLogos.containsKey(appChId)) {
+                                                channelLogos[appChId] = curXmlIcon
+                                            }
+                                        }
+                                    }
+                                    curXmlChanId = null
+                                    curXmlIcon = ""
+                                }
                                 "programme" -> {
                                     val xmlCh = curProgChan
                                     if (xmlCh != null) {
@@ -285,7 +325,7 @@ object ExternalSources {
         } finally {
             conn.disconnect()
         }
-        return programs
+        return XmltvResult(programs, channelLogos)
     }
 
     private fun safeNextText(parser: XmlPullParser): String =

@@ -56,20 +56,28 @@ public final class Tvheadend {
     }
 
     public static final class Channel {
-        public final String id, number, name, streamUrl, tvgId;
+        public final String id, number, name, streamUrl, tvgId, logoUrl;
         public final List<String> tags;
 
-        Channel(String id, String number, String name, List<String> tags) {
-            this(id, number, name, tags, "", "");
+        Channel(String id, String number, String name, List<String> tags, String logoUrl) {
+            this(id, number, name, tags, "", "", logoUrl);
         }
 
-        public Channel(String id, String number, String name, List<String> tags, String streamUrl, String tvgId) {
+        public Channel(
+                String id,
+                String number,
+                String name,
+                List<String> tags,
+                String streamUrl,
+                String tvgId,
+                String logoUrl) {
             this.id = id;
             this.number = number;
             this.name = name;
             this.tags = Collections.unmodifiableList(new ArrayList<>(tags));
             this.streamUrl = streamUrl == null ? "" : streamUrl;
             this.tvgId = tvgId == null ? "" : tvgId;
+            this.logoUrl = logoUrl == null ? "" : logoUrl;
         }
 
         public boolean isExternal() {
@@ -169,11 +177,53 @@ public final class Tvheadend {
                     }
                 }
                 String name = text(row, "name");
+                String logoUrl = resolveIconUrl(text(row, "icon_public_url"), text(row, "icon"));
                 channels.put(id, new Channel(id, text(row, "number"),
-                        name.isEmpty() ? "未命名频道" : name, new ArrayList<>(tags)));
+                        name.isEmpty() ? "未命名频道" : name, new ArrayList<>(tags), logoUrl));
             }
         });
         return new ArrayList<>(channels.values());
+    }
+
+    private String resolveIconUrl(String publicIcon, String rawIcon) {
+        String candidate = !publicIcon.isEmpty() ? publicIcon : rawIcon;
+        if (candidate.isEmpty()) return "";
+        String lower = candidate.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return candidate;
+        }
+        if (lower.contains("://")) {
+            // Skip local/unresolvable schemes like file:// or picon:// when no imagecache URL is exposed
+            return "";
+        }
+        try {
+            String rel = candidate.startsWith("/") ? candidate.substring(1) : candidate;
+            return base.resolve(rel).toASCIIString();
+        } catch (IllegalArgumentException ignored) {
+            return "";
+        }
+    }
+
+    public boolean isSameOriginUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            return sameOrigin(base, URI.create(url));
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    public byte[] fetchIconBytes(String url, int sizeLimit) throws IOException {
+        URI uri;
+        try {
+            uri = URI.create(url);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("台标地址无效", e);
+        }
+        if (!sameOrigin(base, uri)) {
+            throw new IOException("非同源台标地址");
+        }
+        return requestBytes(uri, "读取台标", sizeLimit);
     }
 
     private void loadTags(Map<String, String> names) throws IOException {
@@ -422,6 +472,10 @@ public final class Tvheadend {
     }
 
     private String request(URI uri, String operation, int sizeLimit) throws IOException {
+        return new String(requestBytes(uri, operation, sizeLimit), StandardCharsets.UTF_8);
+    }
+
+    private byte[] requestBytes(URI uri, String operation, int sizeLimit) throws IOException {
         String authorization = basicAuthorization;
         for (int attempt = 0; attempt < 2; attempt++) {
             HttpURLConnection connection = null;
@@ -452,7 +506,7 @@ public final class Tvheadend {
                         }
                         body.write(buffer, 0, length);
                     }
-                    return body.toString("UTF-8");
+                    return body.toByteArray();
                 }
             } catch (HttpFailure | InvalidResponse failure) {
                 throw failure;

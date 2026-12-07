@@ -466,11 +466,12 @@ private fun InfobarOsd(
             .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
             .padding(horizontal = 18.dp, vertical = 10.dp),
     ) {
-        // Left: Dynamic-width Channel Number + Name + Crisp Enigma2 Tech Badges
-        // Adapts snugly to short names (e.g. 81 翡翠台) and caps cleanly on long names (up to 336dp)
+        // Left: Dynamic-width Channel Number + Optional Logo + Name + Crisp Enigma2 Tech Badges
+        // Adapts snugly to short names (e.g. 81 翡翠台) and caps cleanly on long names
+        val logoUrl = state.logoUrlFor(channel)
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.widthIn(min = 148.dp, max = 336.dp),
+            modifier = Modifier.widthIn(min = 148.dp, max = if (logoUrl.isNotEmpty()) 388.dp else 336.dp),
         ) {
             if (channel.number.isNotEmpty()) {
                 Text(
@@ -481,6 +482,14 @@ private fun InfobarOsd(
                     maxLines = 1,
                 )
                 Spacer(Modifier.width(12.dp))
+            }
+            if (logoUrl.isNotEmpty()) {
+                ChannelLogoImage(
+                    url = logoUrl,
+                    maxWidth = 48.dp,
+                    maxHeight = 32.dp,
+                    trailingSpace = 10.dp,
+                )
             }
             Column(
                 verticalArrangement = Arrangement.Center,
@@ -700,6 +709,14 @@ private fun ProgramAlertCard(
                 )
             }
             Spacer(Modifier.width(8.dp))
+            if (alert.logoUrl.isNotEmpty()) {
+                ChannelLogoImage(
+                    url = alert.logoUrl,
+                    maxWidth = 28.dp,
+                    maxHeight = 18.dp,
+                    trailingSpace = 6.dp,
+                )
+            }
             Text(
                 text = if (alert.channelNumber.isNotEmpty()) "${alert.channelNumber} ${alert.channelName}" else alert.channelName,
                 color = TvColors.TextSub,
@@ -955,6 +972,7 @@ private fun ChannelsDrawerOsd(
                         ChannelRow(
                             number = ch.number,
                             name = ch.name,
+                            logoUrl = state.logoUrlFor(ch),
                             programTitle = progTitle,
                             isPlaying = playing,
                             isFavorite = fav,
@@ -1046,6 +1064,7 @@ private fun CategoryRow(
 private fun ChannelRow(
     number: String,
     name: String,
+    logoUrl: String,
     programTitle: String?,
     isPlaying: Boolean,
     isFavorite: Boolean,
@@ -1109,6 +1128,14 @@ private fun ChannelRow(
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 modifier = Modifier.width(32.dp),
+            )
+        }
+        if (logoUrl.isNotEmpty()) {
+            ChannelLogoImage(
+                url = logoUrl,
+                maxWidth = 34.dp,
+                maxHeight = 22.dp,
+                trailingSpace = 8.dp,
             )
         }
         Column(
@@ -1335,6 +1362,7 @@ private fun EnigmaEpgOsd(
                     EpgChannelRow(
                         number = ch.number,
                         name = ch.name,
+                        logoUrl = state.logoUrlFor(ch),
                         isSelected = ch.id == activeChanId,
                         canFocus = allowLeftFocus,
                         focusRequester = if (ch.id == activeChanId) activeChanReq else null,
@@ -1492,6 +1520,7 @@ private fun EpgEventFooter(descProvider: () -> String) {
 private fun EpgChannelRow(
     number: String,
     name: String,
+    logoUrl: String,
     isSelected: Boolean,
     canFocus: Boolean,
     focusRequester: FocusRequester?,
@@ -1543,6 +1572,14 @@ private fun EpgChannelRow(
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.width(28.dp),
                 maxLines = 1,
+            )
+        }
+        if (logoUrl.isNotEmpty()) {
+            ChannelLogoImage(
+                url = logoUrl,
+                maxWidth = 26.dp,
+                maxHeight = 17.dp,
+                trailingSpace = 6.dp,
             )
         }
         Text(
@@ -2308,6 +2345,15 @@ private fun RightMenuOsd(
                 onLeft = { actions.cycleReminderLead(-1) },
                 onRight = { actions.cycleReminderLead(1) },
                 onClick = { actions.cycleReminderLead(1) },
+            )
+            MenuRow(
+                icon = "logo",
+                label = "显示台标",
+                value = if (state.showLogos) "开启" else "关闭",
+                valueColor = if (state.showLogos) TvColors.Accent else TvColors.TextMuted,
+                onLeft = actions::toggleShowLogos,
+                onRight = actions::toggleShowLogos,
+                onClick = actions::toggleShowLogos,
             )
             MenuRow(
                 icon = "sync",

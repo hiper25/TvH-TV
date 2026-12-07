@@ -295,6 +295,14 @@ fun TvGlyph(
                 drawLine(tint, pt(12f, 7.5f), pt(12f, 13f), stroke.width, StrokeCap.Round)
                 drawCircle(tint, 1.15f * s, pt(12f, 16.4f), style = Fill)
             }
+            "logo" -> {
+                drawRoundRect(tint, pt(3f, 5f), Size(18f * s, 14f * s), CornerRadius(2.4f * s), style = stroke)
+                drawCircle(tint, 1.6f * s, pt(8.5f, 10f), style = Fill)
+                path1.reset()
+                val p1 = pt(5.5f, 16.5f); val p2 = pt(10.5f, 12f); val p3 = pt(13.5f, 14.8f); val p4 = pt(16f, 11.5f); val p5 = pt(19f, 16.5f)
+                path1.moveTo(p1.x, p1.y); path1.lineTo(p2.x, p2.y); path1.lineTo(p3.x, p3.y); path1.lineTo(p4.x, p4.y); path1.lineTo(p5.x, p5.y)
+                drawPath(path1, tint, style = stroke)
+            }
             "sync" -> {
                 drawArc(
                     color = tint,

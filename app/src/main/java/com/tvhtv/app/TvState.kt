@@ -40,6 +40,7 @@ data class ProgramAlert(
     val channelId: String,
     val channelName: String,
     val channelNumber: String,
+    val logoUrl: String = "",
     val current: Tvheadend.Program,
     val next: Tvheadend.Program?,
     val isReminder: Boolean = false,
@@ -63,6 +64,7 @@ data class TvUiState(
     val connecting: Boolean = false,
     val connectError: String? = null,
     val channels: List<Tvheadend.Channel> = emptyList(),
+    val channelLogos: Map<String, String> = emptyMap(),
     val tuned: Tvheadend.Channel? = null,
     val filter: String = FILTER_ALL,
     val favorites: Set<String> = emptySet(),
@@ -86,6 +88,7 @@ data class TvUiState(
     val zapDirection: Int = ZAP_DOWN_NEXT,
     val backRecallEnabled: Boolean = true,
     val reminderLeadMin: Int = 1,
+    val showLogos: Boolean = true,
     val streamMeta: String = "",
     val streamLoading: Boolean = false,
     val streamLoadingText: String? = null,
@@ -184,6 +187,12 @@ data class TvUiState(
 
     fun nextProgram(channelId: String, nowSec: Long = clockEpochSec): Tvheadend.Program? =
         guide[channelId]?.firstOrNull { it.start > nowSec }
+
+    fun logoUrlFor(channel: Tvheadend.Channel?): String {
+        if (!showLogos || channel == null) return ""
+        if (channel.logoUrl.isNotEmpty()) return channel.logoUrl
+        return channelLogos[channel.id].orEmpty()
+    }
 }
 
 @Stable
@@ -213,6 +222,7 @@ interface TvActions {
     fun cycleZapDirection(delta: Int)
     fun toggleBackRecall()
     fun cycleReminderLead(delta: Int)
+    fun toggleShowLogos()
     fun resyncServer()
     fun retryPlayback()
     fun exitApp()
