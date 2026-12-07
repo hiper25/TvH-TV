@@ -219,6 +219,18 @@ fun TvOsdOverlay(
             RightMenuOsd(state = state, actions = actions)
         }
 
+        // 4a. Centered Live Sources Manager (per-source enable/disable + grouping & merge policy)
+        AnimatedVisibility(
+            visible = state.osd == OsdMode.SOURCES,
+            enter = ConnectEnter,
+            exit = ConnectExit,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+        ) {
+            SourcesManagerOsd(state = state, actions = actions)
+        }
+
         // 4b. Centered Software Update Dialog (4 options: 更新 / 忽略 / 本次版本不更新 / 永久不更新)
         var lastDialogRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
         if (state.availableUpdate != null) lastDialogRelease = state.availableUpdate
@@ -440,12 +452,16 @@ private fun InfobarOsd(
             else -> ""
         }
     }
-    val techBadges = remember(state.streamMeta, audioSpec, subBadge, channel.tags, state.savedProfile) {
-        buildList(6) {
+    val techBadges = remember(state.streamMeta, audioSpec, subBadge, channel.tags, channel.routes.size, state.activeRouteIndex, state.savedProfile) {
+        buildList(7) {
             if (state.streamMeta.isNotEmpty()) {
                 for (part in state.streamMeta.split(" · ")) {
                     if (part.isNotBlank()) add(part)
                 }
+            }
+            if (channel.routes.size > 1) {
+                val rIdx = state.activeRouteIndex.coerceIn(0, channel.routes.lastIndex)
+                add("线路 ${rIdx + 1}/${channel.routes.size}")
             }
             if (audioSpec.isNotEmpty()) {
                 add(audioSpec)
@@ -1281,16 +1297,23 @@ private fun ChannelsDrawerOsd(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
+                    val showMultiSourceBadges = state.hasMultipleSources()
                     items(visible, key = { it.id }, contentType = { "channel" }) { ch ->
                         val playing = state.tuned?.id == ch.id
                         val fav = state.isFavorite(ch)
                         val progTitle = nowTitles[ch.id]
+                        val srcBadge = when {
+                            !state.mergeDuplicateChannels && showMultiSourceBadges && ch.sourceName.isNotEmpty() -> ch.sourceName
+                            state.mergeDuplicateChannels && ch.routes.size > 1 -> "${ch.routes.size}源"
+                            else -> null
+                        }
                         ChannelRow(
                             number = ch.number,
                             name = ch.name,
                             logoUrl = state.logoUrlFor(ch),
                             reserveLogoSlot = hasAnyLogo,
                             programTitle = progTitle,
+                            sourceBadge = srcBadge,
                             isPlaying = playing,
                             isFavorite = fav,
                             focusRequester = if (ch.id == targetChannelId) targetChannelRequester else null,
@@ -1384,6 +1407,7 @@ private fun ChannelRow(
     logoUrl: String,
     reserveLogoSlot: Boolean,
     programTitle: String?,
+    sourceBadge: String?,
     isPlaying: Boolean,
     isFavorite: Boolean,
     focusRequester: FocusRequester?,
@@ -1461,14 +1485,35 @@ private fun ChannelRow(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.weight(1f),
         ) {
-            Text(
-                text = name,
-                color = if (isFocused || !isPlaying) TvColors.Text else TvColors.Accent,
-                fontSize = 13.5.sp,
-                fontWeight = if (isFocused || isPlaying) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = name,
+                    color = if (isFocused || !isPlaying) TvColors.Text else TvColors.Accent,
+                    fontSize = 13.5.sp,
+                    fontWeight = if (isFocused || isPlaying) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (!sourceBadge.isNullOrEmpty()) {
+                    Spacer(Modifier.width(5.dp))
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = 58.dp)
+                            .clip(TvShapes.Track)
+                            .background(if (isFocused) Color(0x33FFFFFF) else TvColors.PillBg)
+                            .padding(horizontal = 4.5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = sourceBadge,
+                            color = if (isFocused) TvColors.Text else TvColors.TextMuted,
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
             if (programTitle != null) {
                 Spacer(Modifier.height(1.dp))
                 Text(
@@ -2610,6 +2655,19 @@ private fun RightMenuOsd(
                     onClick = { actions.setOsd(OsdMode.INFOBAR) },
                 )
                 state.tuned?.let { ch ->
+                    if (ch.routes.size > 1) {
+                        val rIdx = state.activeRouteIndex.coerceIn(0, ch.routes.lastIndex)
+                        val rLabel = ch.routes[rIdx].sourceName.ifBlank { "线路 ${rIdx + 1}" }
+                        MenuRow(
+                            icon = "swap",
+                            label = "播放线路",
+                            value = "${rIdx + 1}/${ch.routes.size} · $rLabel",
+                            valueColor = TvColors.Accent,
+                            onLeft = { actions.cycleRoute(-1) },
+                            onRight = { actions.cycleRoute(1) },
+                            onClick = { actions.cycleRoute(1) },
+                        )
+                    }
                     val fav = state.isFavorite(ch)
                     MenuRow(
                         icon = if (fav) "star-filled" else "star",
@@ -2761,10 +2819,285 @@ private fun RightMenuOsd(
                 valueColor = if (state.downloadingUpdate || state.availableUpdate != null) TvColors.Accent else TvColors.TextMuted,
                 onClick = { actions.checkForUpdate(manual = true) },
             )
+            val enabledM3uCount = remember(state.m3uSources) { state.m3uSources.count { it.enabled } }
+            MenuRow(
+                icon = "list",
+                label = "直播源管理",
+                value = if (state.m3uSources.isNotEmpty()) "$enabledM3uCount/${state.m3uSources.size} M3U" else TvUiState.M3U_GROUP_LABELS.getOrElse(state.m3uGroupMode) { "按内容融合" },
+                valueColor = TvColors.Accent,
+                onClick = { actions.setOsd(OsdMode.SOURCES) },
+            )
             MenuRow(
                 icon = "server",
                 label = "源与扫码配置",
                 onClick = { actions.setOsd(OsdMode.CONNECT) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SourcesManagerOsd(
+    state: TvUiState,
+    actions: TvActions,
+) {
+    val firstReq = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { firstReq.requestFocus() }
+    }
+
+    Column(
+        modifier = Modifier
+            .widthIn(min = 440.dp, max = 560.dp)
+            .heightIn(max = 468.dp)
+            .clip(TvShapes.Panel)
+            .background(TvColors.Surface)
+            .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            TvGlyph("server", TvColors.Accent, Modifier.size(16.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "直播源管理",
+                color = TvColors.Text,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "扫码 / 网页端可增删排序",
+                color = TvColors.TextMuted,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+            )
+        }
+
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp)
+                .height(1.dp)
+                .background(TvColors.Hairline),
+        )
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            MenuRow(
+                icon = "list",
+                label = "频道分组方式",
+                value = TvUiState.M3U_GROUP_LABELS.getOrElse(state.m3uGroupMode) { "按内容融合" },
+                valueColor = TvColors.Accent,
+                modifier = Modifier.focusRequester(firstReq),
+                onLeft = { actions.cycleM3uGroupMode(-1) },
+                onRight = { actions.cycleM3uGroupMode(1) },
+                onClick = { actions.cycleM3uGroupMode(1) },
+            )
+            MenuRow(
+                icon = "swap",
+                label = "同名频道处理",
+                value = if (state.mergeDuplicateChannels) "合并多线路" else "独立显示",
+                valueColor = if (state.mergeDuplicateChannels) TvColors.Accent else TvColors.Fav,
+                onLeft = actions::toggleMergeDuplicateChannels,
+                onRight = actions::toggleMergeDuplicateChannels,
+                onClick = actions::toggleMergeDuplicateChannels,
+            )
+
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 5.dp)
+                    .height(1.dp)
+                    .background(TvColors.Hairline),
+            )
+
+            if (state.hasTvheadend) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .clip(TvShapes.Compact)
+                        .background(TvColors.PillBg)
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(TvShapes.Track)
+                            .background(Color(0x285FA8F5))
+                            .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                    ) {
+                        Text("TVH", color = TvColors.Accent, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Tvheadend · ${state.serverHost.ifEmpty { "主服务器" }}",
+                        color = TvColors.Text,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text("主源", color = TvColors.Accent, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+
+            if (state.m3uSources.isEmpty()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp),
+                ) {
+                    Text(
+                        text = "尚未配置 M3U 直播源，可打开「源与扫码配置」或网页端添加",
+                        color = TvColors.TextMuted,
+                        fontSize = 11.5.sp,
+                    )
+                }
+            } else {
+                for (src in state.m3uSources) {
+                    SourceToggleRow(
+                        source = src,
+                        onToggle = { actions.toggleM3uSourceEnabled(src.id) },
+                    )
+                }
+            }
+        }
+
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp, bottom = 6.dp)
+                .height(1.dp)
+                .background(TvColors.Hairline),
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = "OK 启用/停用   ·   ←/→ 切换策略   ·   返回 菜单",
+                color = TvColors.TextMuted,
+                fontSize = 10.5.sp,
+                modifier = Modifier.weight(1f),
+            )
+            val qrBtnReq = remember { FocusRequester() }
+            ActionButton(
+                text = "扫码增删源",
+                focusRequester = qrBtnReq,
+                primary = false,
+                width = 104.dp,
+                fontSize = 11.5.sp,
+                onClick = { actions.setOsd(OsdMode.CONNECT) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SourceToggleRow(
+    source: M3uSource,
+    onToggle: () -> Unit,
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val subtitle = if (source.isFile) source.fileName else source.url
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(TvShapes.Compact)
+            .background(if (isFocused) TvColors.FocusBg else Color.Transparent)
+            .onFocusChanged { isFocused = it.isFocused }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.nativeKeyEvent.keyCode) {
+                    AndroidKeyEvent.KEYCODE_DPAD_LEFT,
+                    AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        onToggle()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(TvShapes.Track)
+                .background(
+                    when {
+                        isFocused -> Color(0x33FFFFFF)
+                        source.isFile -> Color(0x28E8BE5A)
+                        else -> Color(0x285FA8F5)
+                    },
+                )
+                .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
+        ) {
+            Text(
+                text = if (source.isFile) "本地" else "链接",
+                color = when {
+                    isFocused -> TvColors.Text
+                    source.isFile -> TvColors.Fav
+                    else -> TvColors.Accent
+                },
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = source.displayName(),
+                color = if (isFocused || source.enabled) TvColors.Text else TvColors.TextMuted,
+                fontSize = 12.5.sp,
+                fontWeight = if (isFocused || source.enabled) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle.isNotEmpty()) {
+                Text(
+                    text = subtitle,
+                    color = if (isFocused) TvColors.TextFocusSub else TvColors.TextMuted,
+                    fontSize = 9.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Box(
+            modifier = Modifier
+                .clip(TvShapes.Track)
+                .background(
+                    when {
+                        isFocused -> Color(0x33FFFFFF)
+                        source.enabled -> Color(0x285FA8F5)
+                        else -> TvColors.PillBg
+                    },
+                )
+                .padding(horizontal = 7.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = if (source.enabled) "已启用" else "已停用",
+                color = when {
+                    isFocused -> TvColors.Text
+                    source.enabled -> TvColors.Accent
+                    else -> TvColors.TextMuted
+                },
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
             )
         }
     }
@@ -3491,10 +3824,11 @@ private fun ConnectCardOsd(
                 imeAction = ImeAction.Next,
                 onImeAction = { runCatching { xmltvReq.requestFocus() } },
             )
-            if (state.uploadedM3uName.isNotEmpty()) {
+            if (state.m3uSources.isNotEmpty()) {
+                val enabledCount = state.m3uSources.count { it.enabled }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "已上传本地 M3U：${state.uploadedM3uName}（网页端可替换或清除）",
+                    text = "已配置 ${state.m3uSources.size} 个 M3U 源（已启用 $enabledCount 个，扫码/网页端可增删排序与开关）",
                     color = TvColors.Accent,
                     fontSize = 11.sp,
                     maxLines = 1,

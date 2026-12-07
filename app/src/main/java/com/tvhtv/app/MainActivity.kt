@@ -2753,6 +2753,7 @@ class MainActivity : ComponentActivity(), TvActions {
         val st = uiState
         when {
             st.osd == OsdMode.EPG && st.epgDetail != null -> showEpgDetail(null)
+            st.osd == OsdMode.SOURCES -> setOsd(OsdMode.MENU)
             st.osd == OsdMode.CONNECT -> cancelConnection()
             st.osd != OsdMode.NONE -> setOsd(OsdMode.NONE)
             st.playingRecording != null -> {

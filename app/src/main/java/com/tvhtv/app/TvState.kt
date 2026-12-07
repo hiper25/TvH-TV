@@ -11,6 +11,7 @@ enum class OsdMode {
     EPG,
     RECORDINGS,
     MENU,
+    SOURCES,
     UPDATE,
     PLAYBACK_ERROR,
     CONNECT,
