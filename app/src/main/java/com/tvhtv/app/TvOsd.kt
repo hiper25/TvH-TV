@@ -742,7 +742,7 @@ private fun RecordingInfobarOsd(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .height(92.dp)
+            .height(96.dp)
             .clip(TvShapes.Panel)
             .background(TvColors.Surface)
             .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
@@ -847,12 +847,17 @@ private fun RecordingInfobarOsd(
 
         HairlineVertical(height = 48.dp, horizontalPadding = 16.dp)
 
-        // Center: Recording Title + Scrub Delta + Smooth Seekbar + Time Readout + Controls Legend
+        // Center: Recording Title + Steady Scrub Delta + Smooth Seekbar + Time Readout + Legend
         Column(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.weight(1f),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(22.dp),
+            ) {
                 Text(
                     text = entry.title,
                     color = TvColors.Text,
@@ -867,10 +872,12 @@ private fun RecordingInfobarOsd(
                     val sign = if (seekDeltaMs > 0L) "+" else "-"
                     val deltaLabel = (if (seekDeltaMs > 0L) "快进 " else "快退 ") + sign + formatDurationClock(kotlin.math.abs(seekDeltaMs))
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
+                            .height(20.dp)
                             .clip(TvShapes.Track)
                             .background(if (seekDeltaMs > 0L) Color(0x335FA8F5) else Color(0x33E8BE5A))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                            .padding(horizontal = 6.dp),
                     ) {
                         Text(
                             text = deltaLabel,
@@ -891,14 +898,14 @@ private fun RecordingInfobarOsd(
                 )
             }
 
-            Spacer(Modifier.height(7.dp))
+            Spacer(Modifier.height(8.dp))
 
-            // Tactile seek progress bar with circular thumb
+            // Tactile seek progress bar with constant-size thumb (zero vertical twitch)
             BoxWithConstraints(
                 contentAlignment = Alignment.CenterStart,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(12.dp),
+                    .height(14.dp),
             ) {
                 val trackColor = TvColors.Track
                 val fillColor = when {
@@ -921,27 +928,34 @@ private fun RecordingInfobarOsd(
                             .background(fillColor),
                     )
                 }
-                val thumbSize = if (isScrubbing) 11.dp else 9.dp
+                val thumbSize = 10.dp
                 val maxOffset = (maxWidth - thumbSize).coerceAtLeast(0.dp)
                 Box(
                     modifier = Modifier
                         .padding(start = maxOffset * progress)
                         .size(thumbSize)
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(5.dp))
                         .background(TvColors.Text)
-                        .border(1.5.dp, fillColor, RoundedCornerShape(6.dp)),
+                        .border(1.5.dp, fillColor, RoundedCornerShape(5.dp)),
                 )
             }
 
-            Spacer(Modifier.height(5.dp))
+            Spacer(Modifier.height(6.dp))
 
-            Text(
-                text = "OK 暂停/继续   ·   ←/→ 拉动进度（长按加速）   ·   菜单 音轨/字幕/画幅   ·   连按两次返回回直播",
-                color = TvColors.TextMuted,
-                fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Box(
+                contentAlignment = Alignment.CenterStart,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(14.dp),
+            ) {
+                Text(
+                    text = "OK 暂停/继续   ·   ←/→ 拉动进度（长按加速）   ·   菜单 音轨/字幕/画幅   ·   连按两次返回回直播",
+                    color = TvColors.TextMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
         HairlineVertical(height = 48.dp, horizontalPadding = 16.dp)

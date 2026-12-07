@@ -108,11 +108,12 @@ class MainActivity : ComponentActivity(), TvActions {
     private var lastRecordingBackMs: Long = 0L
     private var pendingRecordingResumeMs: Long = 0L
     private var scrubActive: Boolean = false
-    private var scrubOriginMs: Long = 0L
     private var scrubTargetMs: Long = 0L
-    private var scrubHoldSteps: Int = 0
-    private var lastScrubKeyMs: Long = 0L
-    private var lastScrubDir: Int = 0
+    private var scrubHoldStartMs: Long = 0L
+    private var lastScrubStepAppliedMs: Long = 0L
+    private var seekDeltaAccumMs: Long = 0L
+    private var lastSeekCommitTargetMs: Long = -1L
+    private var lastSeekCommitAtMs: Long = 0L
     private var connectionRequest: Int = 0
     private var playbackRequest: Int = 0
     private var streamRetryAttempt: Int = 0
@@ -150,6 +151,12 @@ class MainActivity : ComponentActivity(), TvActions {
         }
     }
     private val commitScrubTask = Runnable { commitScrub() }
+    private val clearSeekDeltaTask = Runnable {
+        seekDeltaAccumMs = 0L
+        if (uiState.recordingSeekDeltaMs != 0L) {
+            uiState = uiState.copy(recordingSeekDeltaMs = 0L)
+        }
+    }
     private val recordingProgressTask = object : Runnable {
         override fun run() {
             val rec = uiState.playingRecording
@@ -447,7 +454,10 @@ class MainActivity : ComponentActivity(), TvActions {
         uiHandler.removeCallbacks(tickerTask)
         uiHandler.removeCallbacks(recordingProgressTask)
         uiHandler.removeCallbacks(commitScrubTask)
+        uiHandler.removeCallbacks(clearSeekDeltaTask)
         scrubActive = false
+        seekDeltaAccumMs = 0L
+        lastSeekCommitTargetMs = -1L
         uiHandler.removeCallbacks(screenWakeRefreshTask)
         uiHandler.removeCallbacks(streamRetryTask)
         releasePlayer()
@@ -459,7 +469,10 @@ class MainActivity : ComponentActivity(), TvActions {
         uiHandler.removeCallbacks(tickerTask)
         uiHandler.removeCallbacks(recordingProgressTask)
         uiHandler.removeCallbacks(commitScrubTask)
+        uiHandler.removeCallbacks(clearSeekDeltaTask)
         scrubActive = false
+        seekDeltaAccumMs = 0L
+        lastSeekCommitTargetMs = -1L
         uiHandler.removeCallbacks(screenWakeRefreshTask)
         uiHandler.removeCallbacks(streamRetryTask)
         stopLanConfigServer()
@@ -626,7 +639,10 @@ class MainActivity : ComponentActivity(), TvActions {
     private fun tuneInternal(channel: Tvheadend.Channel, showInfobar: Boolean) {
         pendingRecordingResumeMs = 0L
         scrubActive = false
+        seekDeltaAccumMs = 0L
+        lastSeekCommitTargetMs = -1L
         uiHandler.removeCallbacks(commitScrubTask)
+        uiHandler.removeCallbacks(clearSeekDeltaTask)
         uiHandler.removeCallbacks(recordingProgressTask)
         val prev = uiState.tuned
         val changed = prev?.id != channel.id || uiState.playingRecording != null
@@ -776,8 +792,11 @@ class MainActivity : ComponentActivity(), TvActions {
         }
         pendingRecordingResumeMs = 0L
         scrubActive = false
+        seekDeltaAccumMs = 0L
+        lastSeekCommitTargetMs = -1L
         lastRecordingBackMs = 0L
         uiHandler.removeCallbacks(commitScrubTask)
+        uiHandler.removeCallbacks(clearSeekDeltaTask)
         val estDurMs = ((entry.stop - entry.start) * 1000L).coerceAtLeast(0L)
         uiState = uiState.copy(
             playingRecording = entry,
@@ -829,8 +848,11 @@ class MainActivity : ComponentActivity(), TvActions {
         if (uiState.playingRecording == null) return
         pendingRecordingResumeMs = 0L
         scrubActive = false
+        seekDeltaAccumMs = 0L
+        lastSeekCommitTargetMs = -1L
         lastRecordingBackMs = 0L
         uiHandler.removeCallbacks(commitScrubTask)
+        uiHandler.removeCallbacks(clearSeekDeltaTask)
         uiHandler.removeCallbacks(recordingProgressTask)
         uiState = uiState.copy(
             playingRecording = null,
@@ -858,19 +880,22 @@ class MainActivity : ComponentActivity(), TvActions {
     private fun syncRecordingProgress() {
         val rec = uiState.playingRecording ?: return
         val exo = player ?: return
+        val now = System.currentTimeMillis()
+        // Avoid snapping back to pre-seek position while ExoPlayer is still settling right after commitScrub
+        if (lastSeekCommitTargetMs >= 0L && now - lastSeekCommitAtMs < 900L && exo.playbackState == Player.STATE_BUFFERING) {
+            return
+        }
         val pos = exo.currentPosition.coerceAtLeast(0L)
         val dur = resolveRecordingDurationMs(exo, rec)
         val paused = !exo.playWhenReady
         if (pos != uiState.recordingPosMs
             || dur != uiState.recordingDurMs
             || paused != uiState.recordingPaused
-            || uiState.recordingSeekDeltaMs != 0L
         ) {
             uiState = uiState.copy(
                 recordingPosMs = pos,
                 recordingDurMs = dur,
                 recordingPaused = paused,
-                recordingSeekDeltaMs = 0L,
             )
         }
     }
@@ -879,45 +904,56 @@ class MainActivity : ComponentActivity(), TvActions {
         val rec = uiState.playingRecording ?: return
         val exo = player ?: return
         val now = System.currentTimeMillis()
+        // Throttle ~50ms hardware key repeats to a smooth, controllable cadence
+        if (repeatCount > 0 && now - lastScrubStepAppliedMs < SCRUB_REPEAT_INTERVAL_MS) {
+            return
+        }
         val dur = resolveRecordingDurationMs(exo, rec)
         if (!scrubActive) {
             scrubActive = true
-            scrubOriginMs = exo.currentPosition.coerceAtLeast(0L)
-            scrubTargetMs = scrubOriginMs
-            scrubHoldSteps = 0
-        } else if (repeatCount > 0 || (now - lastScrubKeyMs < 480L && dir == lastScrubDir)) {
-            scrubHoldSteps++
-        } else {
-            scrubHoldSteps = 0
+            scrubTargetMs = if (lastSeekCommitTargetMs >= 0L && now - lastSeekCommitAtMs < 1_200L) {
+                lastSeekCommitTargetMs
+            } else {
+                exo.currentPosition.coerceAtLeast(0L)
+            }
+            if (uiState.recordingSeekDeltaMs == 0L) {
+                seekDeltaAccumMs = 0L
+            }
         }
-        lastScrubKeyMs = now
-        lastScrubDir = dir
+        if (repeatCount == 0) {
+            scrubHoldStartMs = now
+        }
+        lastScrubStepAppliedMs = now
 
+        val heldMs = (now - scrubHoldStartMs).coerceAtLeast(0L)
         val stepMs = when {
-            scrubHoldSteps == 0 -> 10_000L
-            scrubHoldSteps <= 4 -> 15_000L
-            scrubHoldSteps <= 11 -> 30_000L
-            scrubHoldSteps <= 20 -> 60_000L
-            else -> 120_000L
+            repeatCount == 0 -> 10_000L
+            heldMs < 1_200L -> 10_000L
+            heldMs < 2_800L -> 20_000L
+            heldMs < 4_800L -> 30_000L
+            else -> 60_000L
         }
-        val rawNext = scrubTargetMs + dir * stepMs
+        val prevTarget = scrubTargetMs
+        val rawNext = prevTarget + dir * stepMs
         scrubTargetMs = if (dur > 0L) rawNext.coerceIn(0L, dur) else rawNext.coerceAtLeast(0L)
+        seekDeltaAccumMs += (scrubTargetMs - prevTarget)
 
         uiHandler.removeCallbacks(hideInfobarTask)
         uiHandler.removeCallbacks(commitScrubTask)
+        uiHandler.removeCallbacks(clearSeekDeltaTask)
         val needsOpen = uiState.osd != OsdMode.INFOBAR
         uiState = uiState.copy(
             osd = OsdMode.INFOBAR,
             recordingPosMs = scrubTargetMs,
             recordingDurMs = dur,
-            recordingSeekDeltaMs = scrubTargetMs - scrubOriginMs,
+            recordingSeekDeltaMs = seekDeltaAccumMs,
             clockEpochSec = epochSec(),
         )
         if (needsOpen) {
             uiHandler.removeCallbacks(recordingProgressTask)
             uiHandler.postDelayed(recordingProgressTask, 500L)
         }
-        uiHandler.postDelayed(commitScrubTask, 420L)
+        uiHandler.postDelayed(commitScrubTask, 360L)
     }
 
     private fun commitScrub() {
@@ -925,15 +961,19 @@ class MainActivity : ComponentActivity(), TvActions {
         uiHandler.removeCallbacks(commitScrubTask)
         val target = scrubTargetMs
         scrubActive = false
-        scrubHoldSteps = 0
+        lastSeekCommitTargetMs = target
+        lastSeekCommitAtMs = System.currentTimeMillis()
         val exo = player
         if (exo != null && uiState.playingRecording != null) {
             exo.seekTo(target)
         }
         uiState = uiState.copy(
             recordingPosMs = target,
-            recordingSeekDeltaMs = 0L,
         )
+        uiHandler.removeCallbacks(clearSeekDeltaTask)
+        if (uiState.recordingSeekDeltaMs != 0L) {
+            uiHandler.postDelayed(clearSeekDeltaTask, SEEK_DELTA_HOLD_MS)
+        }
         if (uiState.osd == OsdMode.INFOBAR && !uiState.recordingPaused) {
             uiHandler.removeCallbacks(hideInfobarTask)
             uiHandler.postDelayed(hideInfobarTask, INFOBAR_TIMEOUT_MS)
@@ -2692,6 +2732,8 @@ class MainActivity : ComponentActivity(), TvActions {
             AspectRatioFrameLayout.RESIZE_MODE_FILL,
         )
         private const val INFOBAR_TIMEOUT_MS = 5500L
+        private const val SEEK_DELTA_HOLD_MS = 4000L
+        private const val SCRUB_REPEAT_INTERVAL_MS = 180L
         private const val PROGRAM_ALERT_TIMEOUT_MS = 8500L
         private const val REMINDER_ALERT_TIMEOUT_MS = 15_000L
         private const val UPDATE_TOAST_TIMEOUT_MS = 15_000L
