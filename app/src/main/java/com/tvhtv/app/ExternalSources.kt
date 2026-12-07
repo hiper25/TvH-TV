@@ -59,28 +59,63 @@ object ExternalSources {
         return withScheme
     }
 
-    fun fetchM3uChannels(rawUrl: String, startNumber: Int = 1): List<Tvheadend.Channel> {
+    fun fetchM3uChannels(
+        rawUrl: String,
+        startNumber: Int = 1,
+        sourceId: String = "m3u",
+        sourceName: String = "外部 M3U",
+    ): List<Tvheadend.Channel> {
         val url = normalizeUrl(rawUrl)
         if (url.isEmpty()) return emptyList()
         val conn = openHttp(url)
         try {
-            return parseM3uStream(conn.inputStream, startNumber = startNumber, defaultGroup = "外部 M3U")
+            return parseM3uStream(
+                conn.inputStream,
+                startNumber = startNumber,
+                defaultGroup = sourceName.ifBlank { "外部 M3U" },
+                sourceId = sourceId,
+                sourceName = sourceName.ifBlank { "外部 M3U" },
+            )
         } finally {
             conn.disconnect()
         }
     }
 
-    fun parseM3uFile(file: File, startNumber: Int = 1, defaultGroup: String = "本地 M3U"): List<Tvheadend.Channel> {
+    fun parseM3uFile(
+        file: File,
+        startNumber: Int = 1,
+        defaultGroup: String = "本地 M3U",
+        sourceId: String = "m3u_file",
+        sourceName: String = defaultGroup,
+    ): List<Tvheadend.Channel> {
         if (!file.exists() || !file.isFile || file.length() <= 0L) return emptyList()
         FileInputStream(file).use { fis ->
-            return parseM3uStream(fis, startNumber = startNumber, defaultGroup = defaultGroup)
+            return parseM3uStream(
+                fis,
+                startNumber = startNumber,
+                defaultGroup = defaultGroup.ifBlank { "本地 M3U" },
+                sourceId = sourceId,
+                sourceName = sourceName.ifBlank { "本地 M3U" },
+            )
         }
     }
 
-    fun parseM3uBytes(bytes: ByteArray, startNumber: Int = 1, defaultGroup: String = "本地 M3U"): List<Tvheadend.Channel> {
+    fun parseM3uBytes(
+        bytes: ByteArray,
+        startNumber: Int = 1,
+        defaultGroup: String = "本地 M3U",
+        sourceId: String = "m3u_file",
+        sourceName: String = defaultGroup,
+    ): List<Tvheadend.Channel> {
         if (bytes.isEmpty()) return emptyList()
         ByteArrayInputStream(bytes).use { bis ->
-            return parseM3uStream(bis, startNumber = startNumber, defaultGroup = defaultGroup)
+            return parseM3uStream(
+                bis,
+                startNumber = startNumber,
+                defaultGroup = defaultGroup.ifBlank { "本地 M3U" },
+                sourceId = sourceId,
+                sourceName = sourceName.ifBlank { "本地 M3U" },
+            )
         }
     }
 
@@ -88,8 +123,12 @@ object ExternalSources {
         rawStream: InputStream,
         startNumber: Int = 1,
         defaultGroup: String = "外部 M3U",
+        sourceId: String = "m3u",
+        sourceName: String = defaultGroup,
     ): List<Tvheadend.Channel> {
         val stream = maybeGunzip(rawStream)
+        val cleanSourceId = sourceId.ifBlank { "m3u" }
+        val cleanSourceName = sourceName.ifBlank { defaultGroup }
         BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
             val result = ArrayList<Tvheadend.Channel>(128)
             val seenIds = HashSet<String>()
@@ -137,7 +176,7 @@ object ExternalSources {
                         val num = pendingNumber.ifEmpty { autoNum.toString() }
                         autoNum++
                         val tag = pendingGroup.ifEmpty { defaultGroup }
-                        val id = "m3u_" + stableHash("$name|$line")
+                        val id = "m3u_" + stableHash("$cleanSourceId|$name|$line")
                         if (seenIds.add(id)) {
                             result.add(
                                 Tvheadend.Channel(
@@ -148,6 +187,9 @@ object ExternalSources {
                                     line,
                                     pendingTvgId,
                                     pendingLogo,
+                                    cleanSourceId,
+                                    cleanSourceName,
+                                    null,
                                 ),
                             )
                         }

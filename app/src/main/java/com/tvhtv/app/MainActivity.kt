@@ -98,8 +98,6 @@ class MainActivity : ComponentActivity(), TvActions {
     private var lanConfigServer: LanConfigServer? = null
     private var webRemoteServer: WebRemoteServer? = null
     private var legacyMuted: Boolean = false
-    private val uploadedM3uFile: java.io.File
-        get() = java.io.File(filesDir, "uploaded_playlist.m3u")
     private var previousChannel: Tvheadend.Channel? = null
     private var pendingUpdateApk: java.io.File? = null
     private var guideUntilSec: Long = 0L
@@ -312,12 +310,12 @@ class MainActivity : ComponentActivity(), TvActions {
             .let { if (it in TvUiState.REMINDER_LEAD_OPTIONS) it else 1 }
         val savedShowLogos = prefs.getBoolean("show_logos", true)
         val savedWebRemoteEnabled = prefs.getBoolean("web_remote_enabled", true)
-        val hasUploadedM3u = uploadedM3uFile.exists() && uploadedM3uFile.length() > 0L
-        val savedUploadedM3uName = if (hasUploadedM3u) {
-            prefs.getString("uploaded_m3u_name", "").orEmpty().ifEmpty { "playlist.m3u" }
-        } else {
-            ""
-        }
+        val savedM3uSources = M3uSourceStore.loadAndMigrate(prefs, filesDir)
+        val effectiveM3uUrl = savedM3uSources.firstOrNull { it.isUrl && it.enabled }?.url
+            ?: savedM3uSources.firstOrNull { it.isUrl }?.url
+            ?: savedM3uUrl
+        val savedUploadedM3uName = savedM3uSources.firstOrNull { it.isFile && it.enabled }?.fileName
+            ?: savedM3uSources.firstOrNull { it.isFile }?.fileName.orEmpty()
         subtitlesEnabled = prefs.getBoolean("subtitles_enabled", true)
         interlacedChannelKeys.clear()
         interlacedChannelKeys.addAll(prefs.getStringSet("interlaced_channels", emptySet()).orEmpty())
@@ -333,16 +331,18 @@ class MainActivity : ComponentActivity(), TvActions {
             }
             .toSet()
 
-        val hasAnySource = savedAddress.isNotEmpty() || savedM3uUrl.isNotEmpty() || hasUploadedM3u
+        val hasEnabledM3u = savedM3uSources.any { it.enabled }
+        val hasAnySource = savedAddress.isNotEmpty() || hasEnabledM3u
         uiState = TvUiState(
             osd = if (hasAnySource) OsdMode.NONE else OsdMode.CONNECT,
             savedAddress = savedAddress,
             savedUser = savedUser,
             savedPassword = savedPassword,
             savedProfile = savedProfile,
-            savedM3uUrl = savedM3uUrl,
+            savedM3uUrl = effectiveM3uUrl,
             savedXmltvUrl = savedXmltvUrl,
             uploadedM3uName = savedUploadedM3uName,
+            m3uSources = savedM3uSources,
             webRemoteEnabled = savedWebRemoteEnabled,
             ratioIndex = 0,
             deinterlaceMode = savedDeinterlace,
@@ -393,8 +393,8 @@ class MainActivity : ComponentActivity(), TvActions {
             val candidate = if (savedAddress.isNotEmpty()) {
                 runCatching { Tvheadend.Config(savedAddress, savedUser, savedPassword, savedProfile) }.getOrNull()
             } else null
-            if (candidate != null || savedM3uUrl.isNotEmpty() || hasUploadedM3u) {
-                connect(candidate, savedM3uUrl, savedXmltvUrl)
+            if (candidate != null || hasEnabledM3u) {
+                connect(candidate, savedM3uSources, savedXmltvUrl)
             } else {
                 setOsd(OsdMode.CONNECT)
             }
@@ -1178,12 +1178,11 @@ class MainActivity : ComponentActivity(), TvActions {
 
     override fun resyncServer() {
         val cfg = config
-        val m3u = uiState.savedM3uUrl
+        val sources = uiState.m3uSources
         val xmltv = uiState.savedXmltvUrl
-        val hasLocal = uploadedM3uFile.exists() && uploadedM3uFile.length() > 0L
-        if (cfg != null || m3u.isNotEmpty() || hasLocal) {
+        if (cfg != null || sources.any { it.enabled }) {
             setOsd(OsdMode.NONE)
-            connect(cfg, m3u, xmltv)
+            connect(cfg, sources, xmltv)
         } else {
             setOsd(OsdMode.CONNECT)
         }
@@ -1208,8 +1207,52 @@ class MainActivity : ComponentActivity(), TvActions {
         val trimmedAddr = address.trim()
         val trimmedM3u = m3uUrl.trim()
         val trimmedXmltv = xmltvUrl.trim()
-        val hasLocalM3u = uploadedM3uFile.exists() && uploadedM3uFile.length() > 0L
-        if (trimmedAddr.isEmpty() && trimmedM3u.isEmpty() && !hasLocalM3u) {
+        val currentSources = uiState.m3uSources
+        val updatedSources = ArrayList(currentSources)
+        if (trimmedM3u.isNotEmpty()) {
+            try {
+                val lines = trimmedM3u.split('\n', '\r')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                for (rawLine in lines) {
+                    val norm = ExternalSources.normalizeUrl(rawLine)
+                    val existingIdx = updatedSources.indexOfFirst { it.isUrl && it.url == norm }
+                    if (existingIdx >= 0) {
+                        val existing = updatedSources[existingIdx]
+                        if (!existing.enabled) {
+                            updatedSources[existingIdx] = existing.copy(enabled = true)
+                        }
+                    } else if (lines.size == 1 && updatedSources.count { it.isUrl } == 1 && currentSources.none { it.isUrl && it.url == norm }) {
+                        // Single-URL edit from TV Connect form replaces that single URL source
+                        val idx = updatedSources.indexOfFirst { it.isUrl }
+                        val prev = updatedSources[idx]
+                        updatedSources[idx] = prev.copy(
+                            url = norm,
+                            name = M3uSource.defaultNameFromUrl(norm),
+                            enabled = true,
+                        )
+                    } else {
+                        updatedSources.add(
+                            M3uSource(
+                                id = M3uSource.newId(),
+                                name = M3uSource.defaultNameFromUrl(norm),
+                                type = M3uSource.TYPE_URL,
+                                url = norm,
+                                enabled = true,
+                            ),
+                        )
+                    }
+                }
+            } catch (ex: IllegalArgumentException) {
+                uiState = uiState.copy(connectError = ex.message)
+                return
+            }
+        } else if (updatedSources.count { it.isUrl } == 1 && uiState.savedM3uUrl.isNotEmpty()) {
+            // User explicitly cleared the single URL field
+            updatedSources.removeAll { it.isUrl }
+        }
+
+        if (trimmedAddr.isEmpty() && updatedSources.none { it.enabled }) {
             uiState = uiState.copy(connectError = "请填写 Tvheadend / M3U 地址，或在网页端上传本地 M3U 文件")
             return
         }
@@ -1217,9 +1260,9 @@ class MainActivity : ComponentActivity(), TvActions {
             val candidate = if (trimmedAddr.isNotEmpty()) {
                 Tvheadend.Config(trimmedAddr, user, password, profile)
             } else null
-            val normM3u = if (trimmedM3u.isNotEmpty()) ExternalSources.normalizeUrl(trimmedM3u) else ""
             val normXmltv = if (trimmedXmltv.isNotEmpty()) ExternalSources.normalizeUrl(trimmedXmltv) else ""
-            connect(candidate, normM3u, normXmltv)
+            M3uSourceStore.save(prefs, updatedSources)
+            connect(candidate, updatedSources, normXmltv)
         } catch (ex: IllegalArgumentException) {
             uiState = uiState.copy(connectError = ex.message)
         }
@@ -1534,44 +1577,55 @@ class MainActivity : ComponentActivity(), TvActions {
             return M3uUploadResult(ok = false, error = "未在文件中找到有效的 http/https/rtsp 直播源")
         }
         val safeName = WebRemoteServer.sanitizeFilename(filename)
+        val sourceId = M3uSource.newId()
+        val sourceName = M3uSource.defaultNameFromFile(safeName)
         try {
-            val tmp = java.io.File(filesDir, "uploaded_playlist.m3u.tmp")
-            tmp.outputStream().use { it.write(bytes) }
-            val dst = uploadedM3uFile
-            if (dst.exists()) dst.delete()
-            if (!tmp.renameTo(dst)) {
-                tmp.copyTo(dst, overwrite = true)
-                tmp.delete()
-            }
-            prefs.edit().putString("uploaded_m3u_name", safeName).apply()
+            M3uSourceStore.writeSourceBytes(filesDir, sourceId, bytes)
         } catch (e: Exception) {
             return M3uUploadResult(ok = false, error = "保存文件失败：${e.message ?: "存储异常"}")
         }
+        val newSrc = M3uSource(
+            id = sourceId,
+            name = sourceName,
+            type = M3uSource.TYPE_FILE,
+            fileName = safeName,
+            enabled = true,
+        )
         uiHandler.post {
             if (!isDestroyed) {
                 val st = uiState
-                uiState = st.copy(uploadedM3uName = safeName)
+                val nextSources = st.m3uSources + newSrc
+                M3uSourceStore.save(prefs, nextSources)
+                uiState = st.copy(
+                    m3uSources = nextSources,
+                    uploadedM3uName = safeName,
+                )
                 val candidate = if (st.savedAddress.isNotEmpty()) {
                     runCatching { Tvheadend.Config(st.savedAddress, st.savedUser, st.savedPassword, st.savedProfile) }.getOrNull()
                 } else config
-                connect(candidate, st.savedM3uUrl, st.savedXmltvUrl)
+                connect(candidate, nextSources, st.savedXmltvUrl)
             }
         }
         return M3uUploadResult(ok = true, filename = safeName, channelCount = parsed.size)
     }
 
     private fun handleDeleteUploadedM3u() {
-        runCatching { uploadedM3uFile.delete() }
-        prefs.edit().remove("uploaded_m3u_name").apply()
         uiHandler.post {
             if (isDestroyed) return@post
             val st = uiState
-            uiState = st.copy(uploadedM3uName = "")
+            val removedFiles = st.m3uSources.filter { it.isFile }
+            for (f in removedFiles) M3uSourceStore.deleteSourceFile(filesDir, f.id)
+            val nextSources = st.m3uSources.filterNot { it.isFile }
+            M3uSourceStore.save(prefs, nextSources)
+            uiState = st.copy(
+                m3uSources = nextSources,
+                uploadedM3uName = "",
+            )
             val candidate = if (st.savedAddress.isNotEmpty()) {
                 runCatching { Tvheadend.Config(st.savedAddress, st.savedUser, st.savedPassword, st.savedProfile) }.getOrNull()
             } else config
-            if (candidate != null || st.savedM3uUrl.isNotEmpty()) {
-                connect(candidate, st.savedM3uUrl, st.savedXmltvUrl)
+            if (candidate != null || nextSources.any { it.enabled }) {
+                connect(candidate, nextSources, st.savedXmltvUrl)
             } else {
                 releasePlayer()
                 uiState = uiState.copy(
@@ -1647,7 +1701,7 @@ class MainActivity : ComponentActivity(), TvActions {
     // Tvheadend Connection, Streaming & EPG
     // =========================================================================
 
-    private fun connect(candidate: Tvheadend.Config?, m3uUrl: String, xmltvUrl: String) {
+    private fun connect(candidate: Tvheadend.Config?, m3uSources: List<M3uSource>, xmltvUrl: String) {
         hideKeyboard()
         val req = ++connectionRequest
         uiState = uiState.copy(
@@ -1658,43 +1712,63 @@ class MainActivity : ComponentActivity(), TvActions {
         )
 
         val source = candidate?.let { Tvheadend(it) }
+        val enabledSources = m3uSources.filter { it.enabled }
         worker.execute {
             try {
                 val combined = ArrayList<Tvheadend.Channel>(128)
-                var m3uWarn: String? = null
+                val seenIds = HashSet<String>()
+                val failedSourceNames = ArrayList<String>()
+                var lastM3uError: Exception? = null
                 if (source != null) {
-                    combined.addAll(source.channels())
-                }
-                if (m3uUrl.isNotEmpty()) {
-                    try {
-                        val m3uChans = ExternalSources.fetchM3uChannels(m3uUrl, startNumber = combined.size + 1)
-                        combined.addAll(m3uChans)
-                    } catch (e: Exception) {
-                        if (source == null && !uploadedM3uFile.exists()) throw e
-                        m3uWarn = "外部 M3U 加载失败：${e.message ?: "网络错误"}"
+                    for (ch in source.channels()) {
+                        if (seenIds.add(ch.id)) combined.add(ch)
                     }
                 }
-                val localM3u = uploadedM3uFile
-                if (localM3u.exists() && localM3u.length() > 0L) {
+                for (src in enabledSources) {
+                    if (combined.size >= MAX_TOTAL_CHANNELS) break
+                    val label = src.displayName()
                     try {
-                        val existingIds = combined.mapTo(HashSet(combined.size)) { it.id }
-                        val localChans = ExternalSources.parseM3uFile(
-                            localM3u,
-                            startNumber = combined.size + 1,
-                            defaultGroup = "本地 M3U",
-                        )
-                        for (ch in localChans) {
-                            if (existingIds.add(ch.id)) combined.add(ch)
+                        val loaded = if (src.isFile) {
+                            val f = M3uSourceStore.fileFor(filesDir, src.id)
+                            ExternalSources.parseM3uFile(
+                                f,
+                                startNumber = combined.size + 1,
+                                defaultGroup = label,
+                                sourceId = src.id,
+                                sourceName = label,
+                            )
+                        } else {
+                            ExternalSources.fetchM3uChannels(
+                                src.url,
+                                startNumber = combined.size + 1,
+                                sourceId = src.id,
+                                sourceName = label,
+                            )
+                        }
+                        for (ch in loaded) {
+                            if (combined.size >= MAX_TOTAL_CHANNELS) break
+                            if (seenIds.add(ch.id)) combined.add(ch)
                         }
                     } catch (e: Exception) {
-                        if (combined.isEmpty()) throw e
-                        m3uWarn = "本地 M3U 解析失败：${e.message ?: "格式错误"}"
+                        lastM3uError = e
+                        failedSourceNames.add(label)
                     }
                 }
+                if (source == null && combined.isEmpty() && lastM3uError != null) {
+                    throw lastM3uError
+                }
+                val m3uWarn = if (failedSourceNames.isNotEmpty()) {
+                    "部分 M3U 加载失败已跳过：${failedSourceNames.take(2).joinToString("、")}" +
+                        if (failedSourceNames.size > 2) " 等 ${failedSourceNames.size} 个" else ""
+                } else null
                 uiHandler.post {
                     if (req != connectionRequest || isDestroyed) return@post
+                    val firstUrl = m3uSources.firstOrNull { it.isUrl && it.enabled }?.url
+                        ?: m3uSources.firstOrNull { it.isUrl }?.url.orEmpty()
+                    val firstFileName = m3uSources.firstOrNull { it.isFile && it.enabled }?.fileName
+                        ?: m3uSources.firstOrNull { it.isFile }?.fileName.orEmpty()
                     val sameSource = (config?.address ?: "") == (candidate?.address ?: "")
-                        && uiState.savedM3uUrl == m3uUrl
+                        && uiState.m3uSources == m3uSources
                     val currentTuned = uiState.tuned
                     val preferredId = if (sameSource && currentTuned != null) {
                         currentTuned.id
@@ -1713,24 +1787,28 @@ class MainActivity : ComponentActivity(), TvActions {
                     val savedUsr = candidate?.user.orEmpty()
                     val savedPwd = candidate?.password.orEmpty()
                     val savedProf = candidate?.profile ?: "pass"
+                    M3uSourceStore.save(prefs, m3uSources)
                     prefs.edit()
                         .putString("address", savedAddr)
                         .putString("user", savedUsr)
                         .putString("password", savedPwd)
                         .putString("profile", savedProf)
-                        .putString("m3u_url", m3uUrl)
                         .putString("xmltv_url", xmltvUrl)
                         .apply()
 
                     guideUntilSec = 0L
                     failedAudioSigs.clear()
-                    val ratioScope = savedAddr.ifEmpty { m3uUrl }.ifEmpty { uiState.uploadedM3uName.ifEmpty { "local_m3u" } }
+                    val ratioScope = savedAddr.ifEmpty {
+                        enabledSources.firstOrNull()?.id ?: firstUrl.ifEmpty { firstFileName.ifEmpty { "local_m3u" } }
+                    }
                     val selectedRatio = selected?.let { loadChannelRatio(it.id, ratioScope) } ?: 0
                     playerView?.resizeMode = RESIZE_MODES[selectedRatio]
                     val host = when {
                         savedAddr.isNotEmpty() -> Uri.parse(savedAddr).host.orEmpty()
-                        m3uUrl.isNotEmpty() -> Uri.parse(m3uUrl).host.orEmpty().ifEmpty { "外部 M3U" }
-                        uiState.uploadedM3uName.isNotEmpty() -> uiState.uploadedM3uName
+                        enabledSources.size > 1 -> "${enabledSources.size} 个 M3U 源"
+                        enabledSources.size == 1 -> enabledSources[0].displayName()
+                        firstUrl.isNotEmpty() -> Uri.parse(firstUrl).host.orEmpty().ifEmpty { "外部 M3U" }
+                        firstFileName.isNotEmpty() -> firstFileName
                         else -> ""
                     }
                     uiState = uiState.copy(
@@ -1743,8 +1821,10 @@ class MainActivity : ComponentActivity(), TvActions {
                         savedUser = savedUsr,
                         savedPassword = savedPwd,
                         savedProfile = savedProf,
-                        savedM3uUrl = m3uUrl,
+                        savedM3uUrl = firstUrl,
                         savedXmltvUrl = xmltvUrl,
+                        uploadedM3uName = firstFileName,
+                        m3uSources = m3uSources,
                         channels = combined,
                         channelLogos = emptyMap(),
                         tuned = selected,
@@ -2739,6 +2819,7 @@ class MainActivity : ComponentActivity(), TvActions {
         private const val UPDATE_TOAST_TIMEOUT_MS = 15_000L
         private const val EXIT_CONFIRM_MS = 2000L
         private const val BUFFERING_WATCHDOG_MS = 9000L
+        private const val MAX_TOTAL_CHANNELS = 8000
         private val STREAM_RETRY_DELAYS_MS = longArrayOf(1200L, 2000L, 3000L, 4000L)
 
         private fun epochSec(): Long = System.currentTimeMillis() / 1000L

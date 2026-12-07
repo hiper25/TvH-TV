@@ -61,6 +61,7 @@ data class TvUiState(
     val savedM3uUrl: String = "",
     val savedXmltvUrl: String = "",
     val uploadedM3uName: String = "",
+    val m3uSources: List<M3uSource> = emptyList(),
     val lanConfigUrl: String? = null,
     val webRemoteEnabled: Boolean = true,
     val webRemoteUrl: String? = null,
@@ -145,7 +146,10 @@ data class TvUiState(
     }
 
     fun favoriteKey(channel: Tvheadend.Channel): String {
-        val scope = savedAddress.ifEmpty { savedM3uUrl }.ifEmpty { uploadedM3uName.ifEmpty { "local_m3u" } }
+        val scope = savedAddress.ifEmpty {
+            m3uSources.firstOrNull { it.enabled }?.id
+                ?: savedM3uUrl.ifEmpty { uploadedM3uName.ifEmpty { "local_m3u" } }
+        }
         return "$scope|${channel.id}"
     }
 

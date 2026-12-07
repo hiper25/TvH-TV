@@ -55,12 +55,28 @@ public final class Tvheadend {
         }
     }
 
+    public static final class ChannelRoute {
+        public final String streamUrl, sourceId, sourceName, rawChannelId;
+
+        public ChannelRoute(String streamUrl, String sourceId, String sourceName, String rawChannelId) {
+            this.streamUrl = streamUrl == null ? "" : streamUrl;
+            this.sourceId = sourceId == null ? "" : sourceId;
+            this.sourceName = sourceName == null ? "" : sourceName;
+            this.rawChannelId = rawChannelId == null ? "" : rawChannelId;
+        }
+
+        public boolean isExternal() {
+            return !streamUrl.isEmpty();
+        }
+    }
+
     public static final class Channel {
-        public final String id, number, name, streamUrl, tvgId, logoUrl;
+        public final String id, number, name, streamUrl, tvgId, logoUrl, sourceId, sourceName;
         public final List<String> tags;
+        public final List<ChannelRoute> routes;
 
         Channel(String id, String number, String name, List<String> tags, String logoUrl) {
-            this(id, number, name, tags, "", "", logoUrl);
+            this(id, number, name, tags, "", "", logoUrl, "tvh", "Tvheadend", null);
         }
 
         public Channel(
@@ -71,6 +87,20 @@ public final class Tvheadend {
                 String streamUrl,
                 String tvgId,
                 String logoUrl) {
+            this(id, number, name, tags, streamUrl, tvgId, logoUrl, "", "", null);
+        }
+
+        public Channel(
+                String id,
+                String number,
+                String name,
+                List<String> tags,
+                String streamUrl,
+                String tvgId,
+                String logoUrl,
+                String sourceId,
+                String sourceName,
+                List<ChannelRoute> routes) {
             this.id = id;
             this.number = number;
             this.name = name;
@@ -78,10 +108,32 @@ public final class Tvheadend {
             this.streamUrl = streamUrl == null ? "" : streamUrl;
             this.tvgId = tvgId == null ? "" : tvgId;
             this.logoUrl = logoUrl == null ? "" : logoUrl;
+            this.sourceId = sourceId == null ? "" : sourceId;
+            this.sourceName = sourceName == null ? "" : sourceName;
+            if (routes != null && !routes.isEmpty()) {
+                this.routes = Collections.unmodifiableList(new ArrayList<>(routes));
+            } else {
+                this.routes = Collections.singletonList(
+                        new ChannelRoute(this.streamUrl, this.sourceId, this.sourceName, this.id));
+            }
         }
 
         public boolean isExternal() {
             return !streamUrl.isEmpty();
+        }
+
+        public Channel withMetadata(String newNumber, List<String> newTags, List<ChannelRoute> newRoutes) {
+            return new Channel(
+                    this.id,
+                    newNumber,
+                    this.name,
+                    newTags,
+                    this.streamUrl,
+                    this.tvgId,
+                    this.logoUrl,
+                    this.sourceId,
+                    this.sourceName,
+                    newRoutes);
         }
     }
 
