@@ -97,6 +97,8 @@ data class TvUiState(
     val hdrMode: Int = 0,
     val videoDecoderMode: Int = 0,
     val audioDecoderMode: Int = 0,
+    val videoDecoderPerChannel: Boolean = false,
+    val audioDecoderPerChannel: Boolean = false,
     val zapDirection: Int = ZAP_DOWN_NEXT,
     val backRecallEnabled: Boolean = true,
     val digitTimeoutMs: Int = 2500,

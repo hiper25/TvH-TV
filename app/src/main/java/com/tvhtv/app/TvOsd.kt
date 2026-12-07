@@ -2690,7 +2690,8 @@ private fun RightMenuOsd(
             MenuRow(
                 icon = "decoder",
                 label = "视频解码",
-                value = TvUiState.VIDEO_DECODER_LABELS.getOrElse(state.videoDecoderMode) { "硬解优先" },
+                value = TvUiState.VIDEO_DECODER_LABELS.getOrElse(state.videoDecoderMode) { "硬解优先" } +
+                    if (state.videoDecoderPerChannel) " · 本台" else "",
                 valueColor = TvColors.Accent,
                 onLeft = { actions.cycleVideoDecoderMode(-1) },
                 onRight = { actions.cycleVideoDecoderMode(1) },
@@ -2699,7 +2700,8 @@ private fun RightMenuOsd(
             MenuRow(
                 icon = "audio",
                 label = "音频解码",
-                value = TvUiState.AUDIO_DECODER_LABELS.getOrElse(state.audioDecoderMode) { "软解优先" },
+                value = TvUiState.AUDIO_DECODER_LABELS.getOrElse(state.audioDecoderMode) { "软解优先" } +
+                    if (state.audioDecoderPerChannel) " · 本台" else "",
                 valueColor = TvColors.Accent,
                 onLeft = { actions.cycleAudioDecoderMode(-1) },
                 onRight = { actions.cycleAudioDecoderMode(1) },

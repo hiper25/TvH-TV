@@ -666,12 +666,20 @@ class MainActivity : ComponentActivity(), TvActions {
         val targetRouteIdx = if (changed) loadChannelRouteIndex(channel) else uiState.activeRouteIndex.coerceIn(0, (channel.routes.size - 1).coerceAtLeast(0))
         uiHandler.removeCallbacks(hideProgramAlertTask)
         val targetRatio = loadChannelRatio(channel.id)
+        val targetVideoDecoder = loadChannelVideoDecoder(channel.id)
+        val targetAudioDecoder = loadChannelAudioDecoder(channel.id)
+        val hasVideoOverride = hasChannelVideoDecoder(channel.id)
+        val hasAudioOverride = hasChannelAudioDecoder(channel.id)
         playerView?.resizeMode = RESIZE_MODES[targetRatio]
         uiState = uiState.copy(
             tuned = channel,
             activeRouteIndex = targetRouteIdx,
             playingRecording = null,
             ratioIndex = targetRatio,
+            videoDecoderMode = targetVideoDecoder,
+            audioDecoderMode = targetAudioDecoder,
+            videoDecoderPerChannel = hasVideoOverride,
+            audioDecoderPerChannel = hasAudioOverride,
             programAlert = null,
             streamMeta = if (changed) "" else uiState.streamMeta,
             audioOptions = if (changed) emptyList() else uiState.audioOptions,
@@ -808,8 +816,17 @@ class MainActivity : ComponentActivity(), TvActions {
         uiHandler.removeCallbacks(commitScrubTask)
         uiHandler.removeCallbacks(clearSeekDeltaTask)
         val estDurMs = ((entry.stop - entry.start) * 1000L).coerceAtLeast(0L)
+        val recChId = entry.channelId.orEmpty()
+        val recVideoDecoder = if (recChId.isNotEmpty()) loadChannelVideoDecoder(recChId) else globalVideoDecoderMode()
+        val recAudioDecoder = if (recChId.isNotEmpty()) loadChannelAudioDecoder(recChId) else globalAudioDecoderMode()
+        val recVideoOverride = recChId.isNotEmpty() && hasChannelVideoDecoder(recChId)
+        val recAudioOverride = recChId.isNotEmpty() && hasChannelAudioDecoder(recChId)
         uiState = uiState.copy(
             playingRecording = entry,
+            videoDecoderMode = recVideoDecoder,
+            audioDecoderMode = recAudioDecoder,
+            videoDecoderPerChannel = recVideoOverride,
+            audioDecoderPerChannel = recAudioOverride,
             recordingPosMs = 0L,
             recordingDurMs = estDurMs,
             recordingPaused = false,
@@ -864,8 +881,17 @@ class MainActivity : ComponentActivity(), TvActions {
         uiHandler.removeCallbacks(commitScrubTask)
         uiHandler.removeCallbacks(clearSeekDeltaTask)
         uiHandler.removeCallbacks(recordingProgressTask)
+        val tunedId = uiState.tuned?.id
+        val liveVideoDecoder = if (tunedId != null) loadChannelVideoDecoder(tunedId) else globalVideoDecoderMode()
+        val liveAudioDecoder = if (tunedId != null) loadChannelAudioDecoder(tunedId) else globalAudioDecoderMode()
+        val liveVideoOverride = tunedId != null && hasChannelVideoDecoder(tunedId)
+        val liveAudioOverride = tunedId != null && hasChannelAudioDecoder(tunedId)
         uiState = uiState.copy(
             playingRecording = null,
+            videoDecoderMode = liveVideoDecoder,
+            audioDecoderMode = liveAudioDecoder,
+            videoDecoderPerChannel = liveVideoOverride,
+            audioDecoderPerChannel = liveAudioOverride,
             recordingPosMs = 0L,
             recordingDurMs = 0L,
             recordingPaused = false,
@@ -1114,24 +1140,73 @@ class MainActivity : ComponentActivity(), TvActions {
     override fun cycleVideoDecoderMode(delta: Int) {
         val size = TvUiState.VIDEO_DECODER_LABELS.size
         val next = (uiState.videoDecoderMode + delta + size) % size
-        prefs.edit().putInt("video_decoder_mode", next).apply()
-        uiState = uiState.copy(videoDecoderMode = next, streamMeta = "")
-        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && resumed) {
+        val activeRec = uiState.playingRecording
+        val activeCh = uiState.tuned
+        val targetChannelId = when {
+            activeRec != null -> activeRec.channelId.orEmpty().takeIf { it.isNotEmpty() }
+            activeCh != null -> activeCh.id
+            else -> null
+        }
+        val targetChannelName = when {
+            activeRec != null -> activeRec.channelName.orEmpty().ifEmpty { activeRec.title }
+            activeCh != null -> activeCh.name
+            else -> null
+        }
+        val perChannel = targetChannelId != null
+        if (targetChannelId != null) {
+            prefs.edit().putInt("ch_vdec_${channelPrefKey(targetChannelId)}", next).apply()
+        } else {
+            prefs.edit().putInt("video_decoder_mode", next).apply()
+        }
+        uiState = uiState.copy(
+            videoDecoderMode = next,
+            videoDecoderPerChannel = perChannel,
+            streamMeta = "",
+        )
+        if (uiState.connected && (activeCh != null || activeRec != null) && resumed) {
             startStream()
         }
-        showNotice("视频解码：${TvUiState.VIDEO_DECODER_LABELS[next]}")
+        val label = TvUiState.VIDEO_DECODER_LABELS[next]
+        showNotice(
+            if (targetChannelName != null) "$targetChannelName · 视频解码：$label（已记住本台）"
+            else "视频解码：$label",
+        )
     }
 
     override fun cycleAudioDecoderMode(delta: Int) {
         val size = TvUiState.AUDIO_DECODER_LABELS.size
         val next = (uiState.audioDecoderMode + delta + size) % size
-        prefs.edit().putInt("audio_decoder_mode", next).apply()
+        val activeRec = uiState.playingRecording
+        val activeCh = uiState.tuned
+        val targetChannelId = when {
+            activeRec != null -> activeRec.channelId.orEmpty().takeIf { it.isNotEmpty() }
+            activeCh != null -> activeCh.id
+            else -> null
+        }
+        val targetChannelName = when {
+            activeRec != null -> activeRec.channelName.orEmpty().ifEmpty { activeRec.title }
+            activeCh != null -> activeCh.name
+            else -> null
+        }
+        val perChannel = targetChannelId != null
+        if (targetChannelId != null) {
+            prefs.edit().putInt("ch_adec_${channelPrefKey(targetChannelId)}", next).apply()
+        } else {
+            prefs.edit().putInt("audio_decoder_mode", next).apply()
+        }
         failedAudioSigs.clear()
-        uiState = uiState.copy(audioDecoderMode = next)
-        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && resumed) {
+        uiState = uiState.copy(
+            audioDecoderMode = next,
+            audioDecoderPerChannel = perChannel,
+        )
+        if (uiState.connected && (activeCh != null || activeRec != null) && resumed) {
             startStream()
         }
-        showNotice("音频解码：${TvUiState.AUDIO_DECODER_LABELS[next]}")
+        val label = TvUiState.AUDIO_DECODER_LABELS[next]
+        showNotice(
+            if (targetChannelName != null) "$targetChannelName · 音频解码：$label（已记住本台）"
+            else "音频解码：$label",
+        )
     }
 
     override fun cycleZapDirection(delta: Int) {
@@ -1307,10 +1382,18 @@ class MainActivity : ComponentActivity(), TvActions {
             val curTag = uiState.filter.removePrefix("tag:")
             if (curTag in cats) uiState.filter else TvUiState.FILTER_ALL
         }
+        val matchedVDec = matched?.let { loadChannelVideoDecoder(it.id) } ?: globalVideoDecoderMode()
+        val matchedADec = matched?.let { loadChannelAudioDecoder(it.id) } ?: globalAudioDecoderMode()
+        val matchedVOverride = matched != null && hasChannelVideoDecoder(matched.id)
+        val matchedAOverride = matched != null && hasChannelAudioDecoder(matched.id)
         uiState = uiState.copy(
             channels = assembled,
             tuned = matched,
             activeRouteIndex = matchedRouteIdx,
+            videoDecoderMode = matchedVDec,
+            audioDecoderMode = matchedADec,
+            videoDecoderPerChannel = matchedVOverride,
+            audioDecoderPerChannel = matchedAOverride,
             filter = validFilter,
             epgChannelId = matched?.id ?: uiState.epgChannelId,
         )
@@ -2093,10 +2176,16 @@ class MainActivity : ComponentActivity(), TvActions {
 
                     guideUntilSec = 0L
                     failedAudioSigs.clear()
-                    val ratioScope = savedAddr.ifEmpty {
-                        enabledSources.firstOrNull()?.id ?: firstUrl.ifEmpty { firstFileName.ifEmpty { "local_m3u" } }
+                    val prefScope = savedAddr.ifEmpty {
+                        firstUrl.ifEmpty { firstFileName.ifEmpty { "local_m3u" } }
                     }
-                    val selectedRatio = selected?.let { loadChannelRatio(it.id, ratioScope) } ?: 0
+                    val selectedRatio = selected?.let { loadChannelRatio(it.id, prefScope) } ?: 0
+                    val selectedVideoDecoder = selected?.let { loadChannelVideoDecoder(it.id, prefScope) }
+                        ?: globalVideoDecoderMode()
+                    val selectedAudioDecoder = selected?.let { loadChannelAudioDecoder(it.id, prefScope) }
+                        ?: globalAudioDecoderMode()
+                    val selectedVideoOverride = selected != null && hasChannelVideoDecoder(selected.id, prefScope)
+                    val selectedAudioOverride = selected != null && hasChannelAudioDecoder(selected.id, prefScope)
                     playerView?.resizeMode = RESIZE_MODES[selectedRatio]
                     val host = when {
                         savedAddr.isNotEmpty() -> Uri.parse(savedAddr).host.orEmpty()
@@ -2128,6 +2217,10 @@ class MainActivity : ComponentActivity(), TvActions {
                         dvrEntries = if (source == null) emptyList() else uiState.dvrEntries,
                         loadingDvr = if (source == null) false else uiState.loadingDvr,
                         ratioIndex = selectedRatio,
+                        videoDecoderMode = selectedVideoDecoder,
+                        audioDecoderMode = selectedAudioDecoder,
+                        videoDecoderPerChannel = selectedVideoOverride,
+                        audioDecoderPerChannel = selectedAudioOverride,
                         filter = TvUiState.FILTER_ALL,
                         guide = emptyMap(),
                         guideOffset = 0,
@@ -2731,15 +2824,49 @@ class MainActivity : ComponentActivity(), TvActions {
         }
     }
 
+    private fun currentPrefScope(): String =
+        config?.address
+            ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl }.ifEmpty { uiState.uploadedM3uName.ifEmpty { "local_m3u" } }
+
     private fun channelPrefKey(
         channelId: String,
-        address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl }.ifEmpty { uiState.uploadedM3uName.ifEmpty { "local_m3u" } },
+        address: String = currentPrefScope(),
     ): String = "$address|$channelId"
 
     private fun loadChannelRatio(
         channelId: String,
-        address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl }.ifEmpty { uiState.uploadedM3uName.ifEmpty { "local_m3u" } },
+        address: String = currentPrefScope(),
     ): Int = prefs.getInt("ch_ratio_${channelPrefKey(channelId, address)}", 0).coerceIn(0, RESIZE_MODES.lastIndex)
+
+    private fun globalVideoDecoderMode(): Int =
+        prefs.getInt("video_decoder_mode", BroadcastVideo.VIDEO_DECODER_HARDWARE)
+            .coerceIn(0, TvUiState.VIDEO_DECODER_LABELS.lastIndex)
+
+    private fun globalAudioDecoderMode(): Int =
+        prefs.getInt("audio_decoder_mode", BroadcastVideo.AUDIO_DECODER_SOFTWARE)
+            .coerceIn(0, TvUiState.AUDIO_DECODER_LABELS.lastIndex)
+
+    private fun hasChannelVideoDecoder(
+        channelId: String,
+        address: String = currentPrefScope(),
+    ): Boolean = prefs.contains("ch_vdec_${channelPrefKey(channelId, address)}")
+
+    private fun loadChannelVideoDecoder(
+        channelId: String,
+        address: String = currentPrefScope(),
+    ): Int = prefs.getInt("ch_vdec_${channelPrefKey(channelId, address)}", globalVideoDecoderMode())
+        .coerceIn(0, TvUiState.VIDEO_DECODER_LABELS.lastIndex)
+
+    private fun hasChannelAudioDecoder(
+        channelId: String,
+        address: String = currentPrefScope(),
+    ): Boolean = prefs.contains("ch_adec_${channelPrefKey(channelId, address)}")
+
+    private fun loadChannelAudioDecoder(
+        channelId: String,
+        address: String = currentPrefScope(),
+    ): Int = prefs.getInt("ch_adec_${channelPrefKey(channelId, address)}", globalAudioDecoderMode())
+        .coerceIn(0, TvUiState.AUDIO_DECODER_LABELS.lastIndex)
 
     private fun loadChannelRouteIndex(channel: Tvheadend.Channel): Int {
         if (channel.routes.size <= 1) return 0
