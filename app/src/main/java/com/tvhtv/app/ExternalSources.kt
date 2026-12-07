@@ -205,6 +205,142 @@ object ExternalSources {
         }
     }
 
+    private val QUALITY_SUFFIX_REGEX = Regex(
+        """(\s*[\(\[（【]?\s*(高清|标清|超清|普清|HD|FHD|SD|1080P|720P)\s*[\)\]）】]?)+$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Conservative normalized key for merging duplicate channels across multiple sources:
+     * folds Traditional->Simplified Chinese, strips generic HD/SD quality tags, spaces and hyphens,
+     * while preserving channel numbers, "+", "4K", "8K", and regional descriptors so distinct
+     * channels (e.g. CCTV-5 vs CCTV-5+, CCTV-4 vs CCTV-4K) are never wrongly merged.
+     */
+    fun normalizeChannelMergeKey(rawName: String): String {
+        val stripped = QUALITY_SUFFIX_REGEX.replace(rawName.trim(), "").trim()
+        val sb = StringBuilder(stripped.length)
+        for (ch in stripped) {
+            val mapped = TRAD_TO_SIMP[ch] ?: ch
+            if (mapped.isWhitespace() || mapped == '-' || mapped == '_' || mapped == '·' || mapped == '•') continue
+            sb.append(mapped.lowercaseChar())
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Assembles final channel list from raw Tvheadend + enabled M3U channels according to:
+     * - groupMode: M3U_GROUP_MERGE (original group-title) or M3U_GROUP_BY_SOURCE (isolated per source)
+     * - mergeDuplicates: true (aggregate identical channels into multi-route failover entries)
+     *                    or false (keep every source channel independent with sourceName preserved)
+     */
+    fun assembleChannels(
+        rawChannels: List<Tvheadend.Channel>,
+        groupMode: Int,
+        mergeDuplicates: Boolean,
+        maxTotal: Int = 8000,
+    ): List<Tvheadend.Channel> {
+        if (rawChannels.isEmpty()) return emptyList()
+
+        fun tagsFor(ch: Tvheadend.Channel): List<String> {
+            return if (groupMode == TvUiState.M3U_GROUP_BY_SOURCE) {
+                val srcLabel = ch.sourceName.ifBlank { if (ch.isExternal()) "外部 M3U" else "Tvheadend" }
+                listOf(srcLabel)
+            } else {
+                if (ch.tags.isNotEmpty()) ch.tags
+                else listOf(ch.sourceName.ifBlank { if (ch.isExternal()) "外部 M3U" else "其他" })
+            }
+        }
+
+        if (!mergeDuplicates) {
+            val out = ArrayList<Tvheadend.Channel>(minOf(rawChannels.size, maxTotal))
+            val usedNums = HashSet<String>(rawChannels.size)
+            var autoNum = 1
+            for (ch in rawChannels) {
+                if (out.size >= maxTotal) break
+                val preferredNum = ch.number.trim()
+                val assignedNum = if (preferredNum.isNotEmpty() && usedNums.add(preferredNum)) {
+                    preferredNum
+                } else {
+                    while (!usedNums.add(autoNum.toString())) autoNum++
+                    autoNum.toString()
+                }
+                out.add(ch.withMetadata(assignedNum, tagsFor(ch), ch.routes))
+            }
+            return out
+        }
+
+        // Merge duplicate channels by conservative normalized name into multi-route entries
+        class Acc(
+            val primary: Tvheadend.Channel,
+            val tags: LinkedHashSet<String>,
+            val routes: ArrayList<Tvheadend.ChannelRoute>,
+            val seenRouteKeys: HashSet<String>,
+            var bestLogo: String,
+            var bestTvgId: String,
+        )
+
+        val buckets = LinkedHashMap<String, Acc>(rawChannels.size)
+        for (ch in rawChannels) {
+            val norm = normalizeChannelMergeKey(ch.name)
+            val key = norm.ifEmpty { ch.id }
+            val chTags = tagsFor(ch)
+            val existing = buckets[key]
+            if (existing == null) {
+                if (buckets.size >= maxTotal) continue
+                val routeList = ArrayList<Tvheadend.ChannelRoute>(2)
+                val routeKeys = HashSet<String>()
+                for (r in ch.routes) {
+                    val rk = if (r.isExternal()) r.streamUrl else "tvh:${r.rawChannelId}"
+                    if (routeKeys.add(rk)) routeList.add(r)
+                }
+                buckets[key] = Acc(
+                    primary = ch,
+                    tags = LinkedHashSet(chTags),
+                    routes = routeList,
+                    seenRouteKeys = routeKeys,
+                    bestLogo = ch.logoUrl,
+                    bestTvgId = ch.tvgId,
+                )
+            } else {
+                existing.tags.addAll(chTags)
+                for (r in ch.routes) {
+                    val rk = if (r.isExternal()) r.streamUrl else "tvh:${r.rawChannelId}"
+                    if (existing.seenRouteKeys.add(rk)) existing.routes.add(r)
+                }
+                if (existing.bestLogo.isEmpty() && ch.logoUrl.isNotEmpty()) existing.bestLogo = ch.logoUrl
+                if (existing.bestTvgId.isEmpty() && ch.tvgId.isNotEmpty()) existing.bestTvgId = ch.tvgId
+            }
+        }
+
+        val out = ArrayList<Tvheadend.Channel>(buckets.size)
+        val usedNums = HashSet<String>(buckets.size)
+        var autoNum = 1
+        for (acc in buckets.values) {
+            val preferredNum = acc.primary.number.trim()
+            val assignedNum = if (preferredNum.isNotEmpty() && usedNums.add(preferredNum)) {
+                preferredNum
+            } else {
+                while (!usedNums.add(autoNum.toString())) autoNum++
+                autoNum.toString()
+            }
+            out.add(
+                Tvheadend.Channel(
+                    acc.primary.id,
+                    assignedNum,
+                    acc.primary.name,
+                    ArrayList(acc.tags),
+                    acc.primary.streamUrl,
+                    acc.bestTvgId,
+                    acc.bestLogo,
+                    acc.primary.sourceId,
+                    acc.primary.sourceName,
+                    acc.routes,
+                ),
+            )
+        }
+        return out
+    }
+
     fun fetchXmltvGuide(
         rawUrl: String,
         channels: List<Tvheadend.Channel>,

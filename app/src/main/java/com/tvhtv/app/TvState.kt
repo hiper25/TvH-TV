@@ -62,6 +62,9 @@ data class TvUiState(
     val savedXmltvUrl: String = "",
     val uploadedM3uName: String = "",
     val m3uSources: List<M3uSource> = emptyList(),
+    val m3uGroupMode: Int = M3U_GROUP_MERGE,
+    val mergeDuplicateChannels: Boolean = true,
+    val activeRouteIndex: Int = 0,
     val lanConfigUrl: String? = null,
     val webRemoteEnabled: Boolean = true,
     val webRemoteUrl: String? = null,
@@ -133,12 +136,15 @@ data class TvUiState(
         const val AUDIO_DECODER_HARDWARE = 1
         const val ZAP_DOWN_NEXT = 0
         const val ZAP_UP_NEXT = 1
+        const val M3U_GROUP_MERGE = 0
+        const val M3U_GROUP_BY_SOURCE = 1
         val RATIO_LABELS = listOf("适应", "填充", "拉伸")
         val DEINTERLACE_LABELS = listOf("自动反交错", "强制反交错", "关闭")
         val HDR_LABELS = listOf("自动适配", "强制转SDR", "原生HDR")
         val VIDEO_DECODER_LABELS = listOf("硬解优先", "软解优先")
         val AUDIO_DECODER_LABELS = listOf("软解优先", "硬解优先")
         val ZAP_DIRECTION_LABELS = listOf("下键下一台", "上键下一台")
+        val M3U_GROUP_LABELS = listOf("按内容融合", "按来源隔离")
         val DIGIT_TIMEOUT_OPTIONS = listOf(1500, 2500, 3500, 5000)
         fun digitTimeoutLabel(ms: Int): String = String.format(java.util.Locale.US, "%.1f 秒", ms / 1000f)
         val REMINDER_LEAD_OPTIONS = listOf(0, 1, 2, 5)
@@ -211,6 +217,14 @@ data class TvUiState(
     fun nextProgram(channelId: String, nowSec: Long = clockEpochSec): Tvheadend.Program? =
         guide[channelId]?.firstOrNull { it.start > nowSec }
 
+    fun hasMultipleSources(): Boolean =
+        (if (hasTvheadend) 1 else 0) + m3uSources.count { it.enabled } > 1
+
+    fun activeRouteOf(channel: Tvheadend.Channel? = tuned): Tvheadend.ChannelRoute? {
+        if (channel == null || channel.routes.isEmpty()) return null
+        return channel.routes.getOrNull(activeRouteIndex) ?: channel.routes.first()
+    }
+
     fun logoUrlFor(channel: Tvheadend.Channel?): String {
         if (!showLogos || channel == null) return ""
         if (channel.logoUrl.isNotEmpty()) return channel.logoUrl
@@ -249,6 +263,10 @@ interface TvActions {
     fun cycleReminderLead(delta: Int)
     fun toggleShowLogos()
     fun toggleWebRemote()
+    fun cycleRoute(delta: Int)
+    fun cycleM3uGroupMode(delta: Int)
+    fun toggleMergeDuplicateChannels()
+    fun toggleM3uSourceEnabled(sourceId: String)
     fun resyncServer()
     fun retryPlayback()
     fun exitApp()

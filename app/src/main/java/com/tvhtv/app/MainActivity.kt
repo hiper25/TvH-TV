@@ -98,6 +98,8 @@ class MainActivity : ComponentActivity(), TvActions {
     private var lanConfigServer: LanConfigServer? = null
     private var webRemoteServer: WebRemoteServer? = null
     private var legacyMuted: Boolean = false
+    private var rawLoadedChannels: List<Tvheadend.Channel> = emptyList()
+    private val triedRoutesForTune = HashSet<Int>()
     private var previousChannel: Tvheadend.Channel? = null
     private var pendingUpdateApk: java.io.File? = null
     private var guideUntilSec: Long = 0L
@@ -310,6 +312,9 @@ class MainActivity : ComponentActivity(), TvActions {
             .let { if (it in TvUiState.REMINDER_LEAD_OPTIONS) it else 1 }
         val savedShowLogos = prefs.getBoolean("show_logos", true)
         val savedWebRemoteEnabled = prefs.getBoolean("web_remote_enabled", true)
+        val savedM3uGroupMode = prefs.getInt("m3u_group_mode", TvUiState.M3U_GROUP_MERGE)
+            .coerceIn(0, TvUiState.M3U_GROUP_LABELS.lastIndex)
+        val savedMergeDuplicates = prefs.getBoolean("merge_duplicate_channels", true)
         val savedM3uSources = M3uSourceStore.loadAndMigrate(prefs, filesDir)
         val effectiveM3uUrl = savedM3uSources.firstOrNull { it.isUrl && it.enabled }?.url
             ?: savedM3uSources.firstOrNull { it.isUrl }?.url
@@ -343,6 +348,8 @@ class MainActivity : ComponentActivity(), TvActions {
             savedXmltvUrl = savedXmltvUrl,
             uploadedM3uName = savedUploadedM3uName,
             m3uSources = savedM3uSources,
+            m3uGroupMode = savedM3uGroupMode,
+            mergeDuplicateChannels = savedMergeDuplicates,
             webRemoteEnabled = savedWebRemoteEnabled,
             ratioIndex = 0,
             deinterlaceMode = savedDeinterlace,
@@ -651,15 +658,18 @@ class MainActivity : ComponentActivity(), TvActions {
         }
         if (changed) {
             failedAudioSigs.clear()
+            triedRoutesForTune.clear()
             lastObservedChannelId = channel.id
             val curProg = uiState.currentProgram(channel.id, epochSec())
             lastObservedProgramKey = curProg?.let { "${channel.id}|${it.id}|${it.start}" }
         }
+        val targetRouteIdx = if (changed) loadChannelRouteIndex(channel) else uiState.activeRouteIndex.coerceIn(0, (channel.routes.size - 1).coerceAtLeast(0))
         uiHandler.removeCallbacks(hideProgramAlertTask)
         val targetRatio = loadChannelRatio(channel.id)
         playerView?.resizeMode = RESIZE_MODES[targetRatio]
         uiState = uiState.copy(
             tuned = channel,
+            activeRouteIndex = targetRouteIdx,
             playingRecording = null,
             ratioIndex = targetRatio,
             programAlert = null,
@@ -1173,6 +1183,139 @@ class MainActivity : ComponentActivity(), TvActions {
         } else {
             stopWebRemoteServer()
             showNotice("网页遥控已关闭")
+        }
+    }
+
+    override fun cycleRoute(delta: Int) {
+        val ch = uiState.tuned ?: return
+        if (uiState.playingRecording != null) return
+        val total = ch.routes.size
+        if (total <= 1) {
+            showNotice("当前频道仅有一条线路")
+            return
+        }
+        val cur = uiState.activeRouteIndex.coerceIn(0, total - 1)
+        val next = (cur + delta + total) % total
+        triedRoutesForTune.clear()
+        failedAudioSigs.clear()
+        val route = ch.routes[next]
+        saveChannelRoutePref(ch, route)
+        uiState = uiState.copy(
+            activeRouteIndex = next,
+            streamMeta = "",
+            audioOptions = emptyList(),
+            subtitleOptions = emptyList(),
+        )
+        startStream(resetRetries = true)
+        val label = route.sourceName.ifBlank { "线路 ${next + 1}" }
+        showNotice("已切换：线路 ${next + 1}/$total · $label")
+    }
+
+    override fun cycleM3uGroupMode(delta: Int) {
+        val size = TvUiState.M3U_GROUP_LABELS.size
+        val next = (uiState.m3uGroupMode + delta + size) % size
+        prefs.edit().putInt("m3u_group_mode", next).apply()
+        uiState = uiState.copy(m3uGroupMode = next)
+        reassembleChannelsInPlace()
+        showNotice("频道分组：${TvUiState.M3U_GROUP_LABELS[next]}")
+    }
+
+    override fun toggleMergeDuplicateChannels() {
+        val next = !uiState.mergeDuplicateChannels
+        prefs.edit().putBoolean("merge_duplicate_channels", next).apply()
+        uiState = uiState.copy(mergeDuplicateChannels = next)
+        reassembleChannelsInPlace()
+        showNotice(if (next) "同名频道：已合并为多线路" else "同名频道：按来源独立显示")
+    }
+
+    override fun toggleM3uSourceEnabled(sourceId: String) {
+        val current = uiState.m3uSources
+        val idx = current.indexOfFirst { it.id == sourceId }
+        if (idx < 0) return
+        val target = current[idx]
+        val nextList = current.toMutableList()
+        nextList[idx] = target.copy(enabled = !target.enabled)
+        applyUpdatedM3uSources(nextList, notice = "${target.displayName()}：${if (!target.enabled) "已启用" else "已停用"}")
+    }
+
+    private fun applyUpdatedM3uSources(nextSources: List<M3uSource>, notice: String? = null) {
+        M3uSourceStore.save(prefs, nextSources)
+        val firstUrl = nextSources.firstOrNull { it.isUrl && it.enabled }?.url
+            ?: nextSources.firstOrNull { it.isUrl }?.url.orEmpty()
+        val firstFile = nextSources.firstOrNull { it.isFile && it.enabled }?.fileName
+            ?: nextSources.firstOrNull { it.isFile }?.fileName.orEmpty()
+        uiState = uiState.copy(
+            m3uSources = nextSources,
+            savedM3uUrl = firstUrl,
+            uploadedM3uName = firstFile,
+        )
+        val candidate = if (uiState.savedAddress.isNotEmpty()) {
+            runCatching {
+                Tvheadend.Config(uiState.savedAddress, uiState.savedUser, uiState.savedPassword, uiState.savedProfile)
+            }.getOrNull()
+        } else config
+        if (candidate != null || nextSources.any { it.enabled }) {
+            connect(candidate, nextSources, uiState.savedXmltvUrl)
+            if (notice != null) showNotice(notice)
+        } else {
+            rawLoadedChannels = emptyList()
+            releasePlayer()
+            uiState = uiState.copy(
+                connected = false,
+                channels = emptyList(),
+                tuned = null,
+                activeRouteIndex = 0,
+                guide = emptyMap(),
+                osd = OsdMode.CONNECT,
+            )
+            startLanConfigServer()
+            showNotice(notice ?: "所有直播源均已停用")
+        }
+    }
+
+    private fun reassembleChannelsInPlace() {
+        val raw = rawLoadedChannels
+        if (raw.isEmpty() || !uiState.connected) return
+        val assembled = ExternalSources.assembleChannels(
+            rawChannels = raw,
+            groupMode = uiState.m3uGroupMode,
+            mergeDuplicates = uiState.mergeDuplicateChannels,
+            maxTotal = MAX_TOTAL_CHANNELS,
+        )
+        val cur = uiState.tuned
+        val curRoute = uiState.activeRouteOf(cur)
+        val matched = cur?.let { prev ->
+            assembled.firstOrNull { it.id == prev.id }
+                ?: assembled.firstOrNull { ch ->
+                    curRoute != null && ch.routes.any { r ->
+                        if (curRoute.isExternal()) r.streamUrl == curRoute.streamUrl else !r.isExternal() && r.rawChannelId == curRoute.rawChannelId
+                    }
+                }
+                ?: assembled.firstOrNull { ExternalSources.normalizeChannelMergeKey(it.name) == ExternalSources.normalizeChannelMergeKey(prev.name) }
+        } ?: assembled.firstOrNull()
+        val matchedRouteIdx = if (matched != null && curRoute != null) {
+            matched.routes.indexOfFirst { r ->
+                if (curRoute.isExternal()) r.streamUrl == curRoute.streamUrl else !r.isExternal() && r.rawChannelId == curRoute.rawChannelId
+            }.let { if (it >= 0) it else loadChannelRouteIndex(matched) }
+        } else {
+            matched?.let { loadChannelRouteIndex(it) } ?: 0
+        }
+        val validFilter = if (uiState.filter == TvUiState.FILTER_ALL || uiState.filter == TvUiState.FILTER_FAV) {
+            uiState.filter
+        } else {
+            val cats = assembled.flatMap { it.tags }.toSet()
+            val curTag = uiState.filter.removePrefix("tag:")
+            if (curTag in cats) uiState.filter else TvUiState.FILTER_ALL
+        }
+        uiState = uiState.copy(
+            channels = assembled,
+            tuned = matched,
+            activeRouteIndex = matchedRouteIdx,
+            filter = validFilter,
+            epgChannelId = matched?.id ?: uiState.epgChannelId,
+        )
+        if (uiState.savedXmltvUrl.isNotEmpty() || server != null) {
+            loadGuide()
         }
     }
 
@@ -1715,24 +1858,24 @@ class MainActivity : ComponentActivity(), TvActions {
         val enabledSources = m3uSources.filter { it.enabled }
         worker.execute {
             try {
-                val combined = ArrayList<Tvheadend.Channel>(128)
+                val rawCombined = ArrayList<Tvheadend.Channel>(128)
                 val seenIds = HashSet<String>()
                 val failedSourceNames = ArrayList<String>()
                 var lastM3uError: Exception? = null
                 if (source != null) {
                     for (ch in source.channels()) {
-                        if (seenIds.add(ch.id)) combined.add(ch)
+                        if (seenIds.add(ch.id)) rawCombined.add(ch)
                     }
                 }
                 for (src in enabledSources) {
-                    if (combined.size >= MAX_TOTAL_CHANNELS) break
+                    if (rawCombined.size >= MAX_TOTAL_CHANNELS) break
                     val label = src.displayName()
                     try {
                         val loaded = if (src.isFile) {
                             val f = M3uSourceStore.fileFor(filesDir, src.id)
                             ExternalSources.parseM3uFile(
                                 f,
-                                startNumber = combined.size + 1,
+                                startNumber = rawCombined.size + 1,
                                 defaultGroup = label,
                                 sourceId = src.id,
                                 sourceName = label,
@@ -1740,29 +1883,39 @@ class MainActivity : ComponentActivity(), TvActions {
                         } else {
                             ExternalSources.fetchM3uChannels(
                                 src.url,
-                                startNumber = combined.size + 1,
+                                startNumber = rawCombined.size + 1,
                                 sourceId = src.id,
                                 sourceName = label,
                             )
                         }
                         for (ch in loaded) {
-                            if (combined.size >= MAX_TOTAL_CHANNELS) break
-                            if (seenIds.add(ch.id)) combined.add(ch)
+                            if (rawCombined.size >= MAX_TOTAL_CHANNELS) break
+                            if (seenIds.add(ch.id)) rawCombined.add(ch)
                         }
                     } catch (e: Exception) {
                         lastM3uError = e
                         failedSourceNames.add(label)
                     }
                 }
-                if (source == null && combined.isEmpty() && lastM3uError != null) {
+                if (source == null && rawCombined.isEmpty() && lastM3uError != null) {
                     throw lastM3uError
                 }
+                val activeGroupMode = uiState.m3uGroupMode
+                val activeMergeDup = uiState.mergeDuplicateChannels
+                val combined = ExternalSources.assembleChannels(
+                    rawChannels = rawCombined,
+                    groupMode = activeGroupMode,
+                    mergeDuplicates = activeMergeDup,
+                    maxTotal = MAX_TOTAL_CHANNELS,
+                )
                 val m3uWarn = if (failedSourceNames.isNotEmpty()) {
                     "部分 M3U 加载失败已跳过：${failedSourceNames.take(2).joinToString("、")}" +
                         if (failedSourceNames.size > 2) " 等 ${failedSourceNames.size} 个" else ""
                 } else null
                 uiHandler.post {
                     if (req != connectionRequest || isDestroyed) return@post
+                    rawLoadedChannels = rawCombined
+                    triedRoutesForTune.clear()
                     val firstUrl = m3uSources.firstOrNull { it.isUrl && it.enabled }?.url
                         ?: m3uSources.firstOrNull { it.isUrl }?.url.orEmpty()
                     val firstFileName = m3uSources.firstOrNull { it.isFile && it.enabled }?.fileName
@@ -1782,6 +1935,7 @@ class MainActivity : ComponentActivity(), TvActions {
                     ChannelLogoLoader.setTvheadend(source)
                     previousChannel = null
                     val selected = combined.firstOrNull { it.id == preferredId } ?: combined.firstOrNull()
+                    val selectedRouteIdx = selected?.let { loadChannelRouteIndex(it) } ?: 0
 
                     val savedAddr = candidate?.address.orEmpty()
                     val savedUsr = candidate?.user.orEmpty()
@@ -1828,6 +1982,7 @@ class MainActivity : ComponentActivity(), TvActions {
                         channels = combined,
                         channelLogos = emptyMap(),
                         tuned = selected,
+                        activeRouteIndex = selectedRouteIdx,
                         playingRecording = null,
                         dvrEntries = if (source == null) emptyList() else uiState.dvrEntries,
                         loadingDvr = if (source == null) false else uiState.loadingDvr,
@@ -1890,8 +2045,17 @@ class MainActivity : ComponentActivity(), TvActions {
         if (rec == null && ch == null) return
 
         val gen = playbackRequest
+        val routeIdx = if (rec == null && ch != null && ch.routes.isNotEmpty()) {
+            uiState.activeRouteIndex.coerceIn(0, ch.routes.lastIndex)
+        } else 0
+        val activeRoute = if (rec == null && ch != null) ch.routes.getOrNull(routeIdx) else null
+        if (rec == null && ch != null) {
+            triedRoutesForTune.add(routeIdx)
+        }
         val loadingLabel = if (streamRetryAttempt > 0) {
             "正在重新连接 ($streamRetryAttempt/${STREAM_RETRY_DELAYS_MS.size})…"
+        } else if (ch != null && ch.routes.size > 1 && activeRoute != null) {
+            "正在缓冲（线路 ${routeIdx + 1}/${ch.routes.size}）…"
         } else {
             "正在缓冲…"
         }
@@ -1911,7 +2075,10 @@ class MainActivity : ComponentActivity(), TvActions {
                     val active = server ?: throw IllegalStateException("未连接 Tvheadend 服务器")
                     stream = active.dvrStream(rec.uuid)
                     streamKeyId = "dvr_${rec.uuid}"
-                } else if (ch != null && ch.isExternal()) {
+                } else if (ch != null && activeRoute != null && activeRoute.isExternal()) {
+                    stream = Tvheadend.Stream(java.net.URI.create(activeRoute.streamUrl))
+                    streamKeyId = ch.id
+                } else if (ch != null && activeRoute == null && ch.isExternal()) {
                     stream = Tvheadend.Stream(java.net.URI.create(ch.streamUrl))
                     streamKeyId = ch.id
                 } else if (ch != null) {
@@ -1941,6 +2108,31 @@ class MainActivity : ComponentActivity(), TvActions {
 
     private fun scheduleStreamRetryOrFail(reason: String, allowRetry: Boolean = true) {
         if (!resumed || isDestroyed) return
+        // Multi-route automatic failover: after 1 quick retry on a failing route, move to next untried route
+        val liveCh = if (uiState.playingRecording == null) uiState.tuned else null
+        if (allowRetry && liveCh != null && liveCh.routes.size > 1 && streamRetryAttempt >= 1) {
+            val total = liveCh.routes.size
+            val curIdx = uiState.activeRouteIndex.coerceIn(0, total - 1)
+            val nextIdx = (1 until total)
+                .map { (curIdx + it) % total }
+                .firstOrNull { it !in triedRoutesForTune }
+            if (nextIdx != null) {
+                val nextRoute = liveCh.routes[nextIdx]
+                triedRoutesForTune.add(nextIdx)
+                streamRetryAttempt = 0
+                failedAudioSigs.clear()
+                uiState = uiState.copy(
+                    activeRouteIndex = nextIdx,
+                    streamMeta = "",
+                    audioOptions = emptyList(),
+                    subtitleOptions = emptyList(),
+                )
+                val label = nextRoute.sourceName.ifBlank { "线路 ${nextIdx + 1}" }
+                showNotice("线路 ${curIdx + 1} 不可用，已切换至线路 ${nextIdx + 1}/$total · $label")
+                startStream(resetRetries = true)
+                return
+            }
+        }
         if (allowRetry && streamRetryAttempt < STREAM_RETRY_DELAYS_MS.size) {
             val delayMs = STREAM_RETRY_DELAYS_MS[streamRetryAttempt]
             streamRetryAttempt++
@@ -2399,6 +2591,18 @@ class MainActivity : ComponentActivity(), TvActions {
         channelId: String,
         address: String = config?.address ?: uiState.savedAddress.ifEmpty { uiState.savedM3uUrl }.ifEmpty { uiState.uploadedM3uName.ifEmpty { "local_m3u" } },
     ): Int = prefs.getInt("ch_ratio_${channelPrefKey(channelId, address)}", 0).coerceIn(0, RESIZE_MODES.lastIndex)
+
+    private fun loadChannelRouteIndex(channel: Tvheadend.Channel): Int {
+        if (channel.routes.size <= 1) return 0
+        val prefSourceId = prefs.getString("ch_route_${channelPrefKey(channel.id)}", "").orEmpty()
+        if (prefSourceId.isEmpty()) return 0
+        val idx = channel.routes.indexOfFirst { it.sourceId == prefSourceId }
+        return if (idx >= 0) idx else 0
+    }
+
+    private fun saveChannelRoutePref(channel: Tvheadend.Channel, route: Tvheadend.ChannelRoute) {
+        prefs.edit().putString("ch_route_${channelPrefKey(channel.id)}", route.sourceId).apply()
+    }
 
     private fun isAudioFallbackError(error: PlaybackException): Boolean = when (error.errorCode) {
         PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
