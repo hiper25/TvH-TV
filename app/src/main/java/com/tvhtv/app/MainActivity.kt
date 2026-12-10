@@ -78,9 +78,13 @@ class MainActivity : ComponentActivity(), TvActions {
     private var hasHardwareTvDeinterlacer: Boolean = false
     private var subtitlesEnabled: Boolean = true
     private val interlacedChannelKeys = HashSet<String>()
+    private val hlg10BitChannelKeys = HashSet<String>()
     private val failedAudioSigs = HashSet<String>()
     private var activeDeinterlaceEffect: Boolean = false
     private var deinterlaceFailed: Boolean = false
+    private var activeVideoEnhanceEffect: Boolean = false
+    private var activeHlgFixEffect: Boolean = false
+    private var videoEnhanceFailed: Boolean = false
     private var activeVideoDecoderName: String? = null
     private var activeAudioDecoderName: String? = null
     private var activeChannelId: String? = null
@@ -310,6 +314,10 @@ class MainActivity : ComponentActivity(), TvActions {
             .coerceIn(0, TvUiState.VIDEO_DECODER_LABELS.lastIndex)
         val savedAudioDecoderMode = prefs.getInt("audio_decoder_mode", BroadcastVideo.AUDIO_DECODER_SOFTWARE)
             .coerceIn(0, TvUiState.AUDIO_DECODER_LABELS.lastIndex)
+        val savedHlgFixMode = prefs.getInt("hlg_fix_mode", BroadcastVideo.HLG_FIX_OFF)
+            .coerceIn(0, TvUiState.HLG_FIX_LABELS.lastIndex)
+        val savedSharpenMode = prefs.getInt("sharpen_mode", BroadcastVideo.SHARPEN_OFF)
+            .coerceIn(0, TvUiState.SHARPEN_LABELS.lastIndex)
         val savedRecordMode = prefs.getInt("record_mode", TvUiState.RECORD_MODE_REMOTE)
             .coerceIn(0, TvUiState.RECORD_MODE_LABELS.lastIndex)
         val savedZapDirection = prefs.getInt("zap_direction", TvUiState.ZAP_DOWN_NEXT)
@@ -365,6 +373,8 @@ class MainActivity : ComponentActivity(), TvActions {
             hdrMode = savedHdrMode,
             videoDecoderMode = savedVideoDecoderMode,
             audioDecoderMode = savedAudioDecoderMode,
+            hlgFixMode = savedHlgFixMode,
+            sharpenMode = savedSharpenMode,
             recordMode = savedRecordMode,
             zapDirection = savedZapDirection,
             backRecallEnabled = savedBackRecall,
@@ -678,8 +688,10 @@ class MainActivity : ComponentActivity(), TvActions {
         val targetRatio = loadChannelRatio(channel.id)
         val targetVideoDecoder = loadChannelVideoDecoder(channel.id)
         val targetAudioDecoder = loadChannelAudioDecoder(channel.id)
+        val targetHlgFix = loadChannelHlgFix(channel.id)
         val hasVideoOverride = hasChannelVideoDecoder(channel.id)
         val hasAudioOverride = hasChannelAudioDecoder(channel.id)
+        val hasHlgOverride = hasChannelHlgFix(channel.id)
         playerView?.resizeMode = RESIZE_MODES[targetRatio]
         uiState = uiState.copy(
             tuned = channel,
@@ -690,8 +702,12 @@ class MainActivity : ComponentActivity(), TvActions {
             audioDecoderMode = targetAudioDecoder,
             videoDecoderPerChannel = hasVideoOverride,
             audioDecoderPerChannel = hasAudioOverride,
+            hlgFixMode = targetHlgFix,
+            hlgFixPerChannel = hasHlgOverride,
             programAlert = null,
             streamMeta = if (changed) "" else uiState.streamMeta,
+            streamDiagnostics = if (changed) emptyList() else uiState.streamDiagnostics,
+            colorSourceHint = if (changed) "" else uiState.colorSourceHint,
             audioOptions = if (changed) emptyList() else uiState.audioOptions,
             subtitleOptions = if (changed) emptyList() else uiState.subtitleOptions,
         )
@@ -846,19 +862,25 @@ class MainActivity : ComponentActivity(), TvActions {
         val recChId = entry.channelId.orEmpty()
         val recVideoDecoder = if (recChId.isNotEmpty()) loadChannelVideoDecoder(recChId) else globalVideoDecoderMode()
         val recAudioDecoder = if (recChId.isNotEmpty()) loadChannelAudioDecoder(recChId) else globalAudioDecoderMode()
+        val recHlgFix = if (recChId.isNotEmpty()) loadChannelHlgFix(recChId) else globalHlgFixMode()
         val recVideoOverride = recChId.isNotEmpty() && hasChannelVideoDecoder(recChId)
         val recAudioOverride = recChId.isNotEmpty() && hasChannelAudioDecoder(recChId)
+        val recHlgOverride = recChId.isNotEmpty() && hasChannelHlgFix(recChId)
         uiState = uiState.copy(
             playingRecording = entry,
             videoDecoderMode = recVideoDecoder,
             audioDecoderMode = recAudioDecoder,
             videoDecoderPerChannel = recVideoOverride,
             audioDecoderPerChannel = recAudioOverride,
+            hlgFixMode = recHlgFix,
+            hlgFixPerChannel = recHlgOverride,
             recordingPosMs = 0L,
             recordingDurMs = estDurMs,
             recordingPaused = false,
             recordingSeekDeltaMs = 0L,
             streamMeta = "",
+            streamDiagnostics = emptyList(),
+            colorSourceHint = "",
             audioOptions = emptyList(),
             subtitleOptions = emptyList(),
         )
@@ -933,14 +955,18 @@ class MainActivity : ComponentActivity(), TvActions {
         val tunedId = uiState.tuned?.id
         val liveVideoDecoder = if (tunedId != null) loadChannelVideoDecoder(tunedId) else globalVideoDecoderMode()
         val liveAudioDecoder = if (tunedId != null) loadChannelAudioDecoder(tunedId) else globalAudioDecoderMode()
+        val liveHlgFix = if (tunedId != null) loadChannelHlgFix(tunedId) else globalHlgFixMode()
         val liveVideoOverride = tunedId != null && hasChannelVideoDecoder(tunedId)
         val liveAudioOverride = tunedId != null && hasChannelAudioDecoder(tunedId)
+        val liveHlgOverride = tunedId != null && hasChannelHlgFix(tunedId)
         uiState = uiState.copy(
             playingRecording = null,
             videoDecoderMode = liveVideoDecoder,
             audioDecoderMode = liveAudioDecoder,
             videoDecoderPerChannel = liveVideoOverride,
             audioDecoderPerChannel = liveAudioOverride,
+            hlgFixMode = liveHlgFix,
+            hlgFixPerChannel = liveHlgOverride,
             recordingPosMs = 0L,
             recordingDurMs = 0L,
             recordingPaused = false,
@@ -1184,6 +1210,54 @@ class MainActivity : ComponentActivity(), TvActions {
             startStream()
         }
         showNotice("HDR 输出：${TvUiState.HDR_LABELS[next]}")
+    }
+
+    override fun cycleHlgFixMode(delta: Int) {
+        val size = TvUiState.HLG_FIX_LABELS.size
+        val next = (uiState.hlgFixMode + delta + size) % size
+        val activeRec = uiState.playingRecording
+        val activeCh = uiState.tuned
+        val targetChannelId = when {
+            activeRec != null -> activeRec.channelId.orEmpty().takeIf { it.isNotEmpty() }
+            activeCh != null -> activeCh.id
+            else -> null
+        }
+        val targetChannelName = when {
+            activeRec != null -> activeRec.channelName.orEmpty().ifEmpty { activeRec.title }
+            activeCh != null -> activeCh.name
+            else -> null
+        }
+        val perChannel = targetChannelId != null
+        if (targetChannelId != null) {
+            prefs.edit().putInt("ch_hlgfix_${channelPrefKey(targetChannelId)}", next).apply()
+        } else {
+            prefs.edit().putInt("hlg_fix_mode", next).apply()
+        }
+        videoEnhanceFailed = false
+        uiState = uiState.copy(
+            hlgFixMode = next,
+            hlgFixPerChannel = perChannel,
+        )
+        if (uiState.connected && (activeCh != null || activeRec != null) && resumed) {
+            startStream()
+        }
+        val label = TvUiState.HLG_FIX_LABELS[next]
+        showNotice(
+            if (targetChannelName != null) "HLG 识别：$label（已记住 $targetChannelName）"
+            else "HLG 识别：$label",
+        )
+    }
+
+    override fun cycleSharpenMode(delta: Int) {
+        val size = TvUiState.SHARPEN_LABELS.size
+        val next = (uiState.sharpenMode + delta + size) % size
+        prefs.edit().putInt("sharpen_mode", next).apply()
+        videoEnhanceFailed = false
+        uiState = uiState.copy(sharpenMode = next)
+        if (uiState.connected && (uiState.tuned != null || uiState.playingRecording != null) && resumed) {
+            startStream()
+        }
+        showNotice("GPU 锐化：${TvUiState.SHARPEN_LABELS[next]}")
     }
 
     override fun cycleVideoDecoderMode(delta: Int) {
@@ -2366,8 +2440,11 @@ class MainActivity : ComponentActivity(), TvActions {
                         ?: globalVideoDecoderMode()
                     val selectedAudioDecoder = selected?.let { loadChannelAudioDecoder(it.id, prefScope) }
                         ?: globalAudioDecoderMode()
+                    val selectedHlgFix = selected?.let { loadChannelHlgFix(it.id, prefScope) }
+                        ?: globalHlgFixMode()
                     val selectedVideoOverride = selected != null && hasChannelVideoDecoder(selected.id, prefScope)
                     val selectedAudioOverride = selected != null && hasChannelAudioDecoder(selected.id, prefScope)
+                    val selectedHlgOverride = selected != null && hasChannelHlgFix(selected.id, prefScope)
                     playerView?.resizeMode = RESIZE_MODES[selectedRatio]
                     val host = when {
                         savedAddr.isNotEmpty() -> Uri.parse(savedAddr).host.orEmpty()
@@ -2401,12 +2478,16 @@ class MainActivity : ComponentActivity(), TvActions {
                         audioDecoderMode = selectedAudioDecoder,
                         videoDecoderPerChannel = selectedVideoOverride,
                         audioDecoderPerChannel = selectedAudioOverride,
+                        hlgFixMode = selectedHlgFix,
+                        hlgFixPerChannel = selectedHlgOverride,
                         filter = TvUiState.FILTER_ALL,
                         guide = emptyMap(),
                         guideOffset = 0,
                         epgChannelId = selected?.id,
                         epgDetail = null,
                         streamMeta = "",
+                        streamDiagnostics = emptyList(),
+                        colorSourceHint = "",
                         audioOptions = emptyList(),
                         subtitleOptions = emptyList(),
                         statusMessage = if (selected == null) "没有可用频道" else null,
@@ -2599,7 +2680,16 @@ class MainActivity : ComponentActivity(), TvActions {
                     && allowAutoGpuDeint
                     && interlacedChannelKeys.contains(chKey))
             )
+        val activeHlgFixMode = uiState.hlgFixMode
+        val activeSharpenMode = uiState.sharpenMode
+        val shouldHlgFixNow = !videoEnhanceFailed && (
+            activeHlgFixMode == BroadcastVideo.HLG_FIX_EXTENDED
+                || (activeHlgFixMode == BroadcastVideo.HLG_FIX_AUTO_10BIT && hlg10BitChannelKeys.contains(chKey))
+            )
+        val sharpenStrength = if (!videoEnhanceFailed) BroadcastVideo.sharpenStrength(activeSharpenMode) else 0f
         activeDeinterlaceEffect = false
+        activeVideoEnhanceEffect = false
+        activeHlgFixEffect = false
 
         val savedAudioPref = prefs.getString("ch_audio_$chKey", null)
         val savedSubPref = prefs.getString("ch_sub_$chKey", null)
@@ -2655,13 +2745,26 @@ class MainActivity : ComponentActivity(), TvActions {
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
 
+        val effects = ArrayList<androidx.media3.common.Effect>(2)
         if (shouldDeinterlaceNow) {
-            activeDeinterlaceEffect = runCatching {
-                exo.setVideoEffects(listOf(DeinterlaceGlEffect()))
+            effects.add(DeinterlaceGlEffect())
+        }
+        if (shouldHlgFixNow || sharpenStrength > 0.01f) {
+            effects.add(VideoEnhanceGlEffect(applyHlgFix = shouldHlgFixNow, sharpenStrength = sharpenStrength))
+        }
+        if (effects.isNotEmpty()) {
+            val applied = runCatching {
+                exo.setVideoEffects(effects)
                 true
             }.getOrElse {
-                deinterlaceFailed = true
+                if (shouldDeinterlaceNow) deinterlaceFailed = true
+                if (shouldHlgFixNow || sharpenStrength > 0.01f) videoEnhanceFailed = true
                 false
+            }
+            if (applied) {
+                activeDeinterlaceEffect = shouldDeinterlaceNow
+                activeVideoEnhanceEffect = shouldHlgFixNow || sharpenStrength > 0.01f
+                activeHlgFixEffect = shouldHlgFixNow
             }
         }
 
@@ -2782,8 +2885,9 @@ class MainActivity : ComponentActivity(), TvActions {
 
             override fun onPlayerError(error: PlaybackException) {
                 uiHandler.removeCallbacks(bufferingWatchdogTask)
-                if (activeDeinterlaceEffect && !deinterlaceFailed && activeChannelId == channelId) {
-                    deinterlaceFailed = true
+                if ((activeDeinterlaceEffect || activeVideoEnhanceEffect) && activeChannelId == channelId) {
+                    if (activeDeinterlaceEffect) deinterlaceFailed = true
+                    if (activeVideoEnhanceEffect) videoEnhanceFailed = true
                     if (resumed) {
                         uiHandler.post { if (resumed && activeChannelId == channelId) startStream(resetRetries = true) }
                         return
@@ -2876,8 +2980,48 @@ class MainActivity : ComponentActivity(), TvActions {
             caps = displayHdrCaps,
             hdrMode = activeHdrMode,
         )
-        if (meta.isNotEmpty() && meta != uiState.streamMeta) {
-            uiState = uiState.copy(streamMeta = meta)
+        val diag = BroadcastVideo.buildStreamDiagnostics(
+            format = vf,
+            fallbackHeight = fallbackHeight,
+            interlaced = isInterlaced,
+            deinterlaceMode = uiState.deinterlaceMode,
+            gpuDeinterlaceActive = activeDeinterlaceEffect,
+            videoSoftwareActive = videoSwActive,
+            videoDecoderName = activeVideoDecoderName,
+            audioFormat = exo.audioFormat,
+            audioDecoderName = activeAudioDecoderName,
+            caps = displayHdrCaps,
+            hdrMode = activeHdrMode,
+            hlgFixActive = activeHlgFixEffect,
+            sharpenMode = if (activeVideoEnhanceEffect) uiState.sharpenMode else BroadcastVideo.SHARPEN_OFF,
+        )
+        val colorHint = BroadcastVideo.colorSourceLabel(vf, activeHlgFixEffect)
+        if ((meta.isNotEmpty() && meta != uiState.streamMeta)
+            || diag != uiState.streamDiagnostics
+            || colorHint != uiState.colorSourceHint
+        ) {
+            uiState = uiState.copy(
+                streamMeta = if (meta.isNotEmpty()) meta else uiState.streamMeta,
+                streamDiagnostics = diag,
+                colorSourceHint = colorHint,
+            )
+        }
+
+        // If "打开 (10bit)" HLG fix is enabled and we just detected a 10-bit undeclared stream,
+        // engage VideoEnhanceGlEffect automatically on this channel.
+        if (
+            BroadcastVideo.shouldApplyHlgFix(vf, uiState.hlgFixMode)
+            && !activeHlgFixEffect
+            && !videoEnhanceFailed
+            && resumed
+            && activeChannelId == channelId
+        ) {
+            hlg10BitChannelKeys.add(chKey)
+            uiHandler.post {
+                if (resumed && activeChannelId == channelId && !activeHlgFixEffect && !videoEnhanceFailed) {
+                    startStream()
+                }
+            }
         }
 
         // On devices without a dedicated hardware TV deinterlacer (e.g. phones/tablets),
@@ -3054,6 +3198,21 @@ class MainActivity : ComponentActivity(), TvActions {
         address: String = currentPrefScope(),
     ): Int = prefs.getInt("ch_adec_${channelPrefKey(channelId, address)}", globalAudioDecoderMode())
         .coerceIn(0, TvUiState.AUDIO_DECODER_LABELS.lastIndex)
+
+    private fun globalHlgFixMode(): Int =
+        prefs.getInt("hlg_fix_mode", BroadcastVideo.HLG_FIX_OFF)
+            .coerceIn(0, TvUiState.HLG_FIX_LABELS.lastIndex)
+
+    private fun hasChannelHlgFix(
+        channelId: String,
+        address: String = currentPrefScope(),
+    ): Boolean = prefs.contains("ch_hlgfix_${channelPrefKey(channelId, address)}")
+
+    private fun loadChannelHlgFix(
+        channelId: String,
+        address: String = currentPrefScope(),
+    ): Int = prefs.getInt("ch_hlgfix_${channelPrefKey(channelId, address)}", globalHlgFixMode())
+        .coerceIn(0, TvUiState.HLG_FIX_LABELS.lastIndex)
 
     private fun loadChannelRouteIndex(channel: Tvheadend.Channel): Int {
         if (channel.routes.size <= 1) return 0

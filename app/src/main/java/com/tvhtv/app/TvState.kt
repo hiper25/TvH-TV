@@ -99,6 +99,9 @@ data class TvUiState(
     val audioDecoderMode: Int = 0,
     val videoDecoderPerChannel: Boolean = false,
     val audioDecoderPerChannel: Boolean = false,
+    val hlgFixMode: Int = HLG_FIX_OFF,
+    val hlgFixPerChannel: Boolean = false,
+    val sharpenMode: Int = SHARPEN_OFF,
     val recordMode: Int = RECORD_MODE_REMOTE,
     val localRecordingChannelId: String? = null,
     val localRecordingChannelName: String? = null,
@@ -109,6 +112,8 @@ data class TvUiState(
     val reminderLeadMin: Int = 1,
     val showLogos: Boolean = true,
     val streamMeta: String = "",
+    val streamDiagnostics: List<String> = emptyList(),
+    val colorSourceHint: String = "",
     val streamLoading: Boolean = false,
     val streamLoadingText: String? = null,
     val playbackErrorMessage: String? = null,
@@ -141,6 +146,12 @@ data class TvUiState(
         const val VIDEO_DECODER_SOFTWARE = 1
         const val AUDIO_DECODER_SOFTWARE = 0
         const val AUDIO_DECODER_HARDWARE = 1
+        const val HLG_FIX_OFF = 0
+        const val HLG_FIX_AUTO_10BIT = 1
+        const val HLG_FIX_EXTENDED = 2
+        const val SHARPEN_OFF = 0
+        const val SHARPEN_LIGHT = 1
+        const val SHARPEN_STANDARD = 2
         const val RECORD_MODE_REMOTE = 0
         const val RECORD_MODE_LOCAL = 1
         const val ZAP_DOWN_NEXT = 0
@@ -150,6 +161,8 @@ data class TvUiState(
         val RATIO_LABELS = listOf("适应", "填充", "拉伸")
         val DEINTERLACE_LABELS = listOf("自动反交错", "强制反交错", "关闭")
         val HDR_LABELS = listOf("自动适配", "强制转SDR", "原生HDR")
+        val HLG_FIX_LABELS = listOf("关闭", "打开 (10bit)", "扩展 (含8bit)")
+        val SHARPEN_LABELS = listOf("关闭", "轻度", "标准")
         val VIDEO_DECODER_LABELS = listOf("硬解优先", "软解优先")
         val AUDIO_DECODER_LABELS = listOf("软解优先", "硬解优先")
         val RECORD_MODE_LABELS = listOf("Tvheadend 远端", "本地存储")
@@ -271,6 +284,8 @@ interface TvActions {
     fun cycleSubtitle(delta: Int)
     fun cycleDeinterlace(delta: Int)
     fun cycleHdrMode(delta: Int)
+    fun cycleHlgFixMode(delta: Int)
+    fun cycleSharpenMode(delta: Int)
     fun cycleVideoDecoderMode(delta: Int)
     fun cycleAudioDecoderMode(delta: Int)
     fun cycleRecordMode(delta: Int)

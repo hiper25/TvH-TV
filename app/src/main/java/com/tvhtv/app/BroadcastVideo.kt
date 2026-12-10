@@ -72,6 +72,172 @@ object BroadcastVideo {
     const val AUDIO_DECODER_SOFTWARE = 0
     const val AUDIO_DECODER_HARDWARE = 1
 
+    const val HLG_FIX_OFF = 0
+    const val HLG_FIX_AUTO_10BIT = 1
+    const val HLG_FIX_EXTENDED = 2
+
+    const val SHARPEN_OFF = 0
+    const val SHARPEN_LIGHT = 1
+    const val SHARPEN_STANDARD = 2
+
+    fun sharpenStrength(mode: Int): Float = when (mode) {
+        SHARPEN_LIGHT -> 0.35f
+        SHARPEN_STANDARD -> 0.72f
+        else -> 0f
+    }
+
+    fun detectBitDepth(format: Format?): Int {
+        if (format == null) return 8
+        val luma = format.colorInfo?.lumaBitdepth ?: Format.NO_VALUE
+        if (luma in 8..16) return luma
+        val codecs = format.codecs.orEmpty().lowercase(Locale.ROOT)
+        // HEVC Main 10 profile (hev1.2.* / hvc1.2.*) or H.264 High 10 (avc1.6E*) or AV1 Main 10 (av01.*.10)
+        if (codecs.startsWith("hev1.2.") || codecs.startsWith("hvc1.2.")
+            || codecs.startsWith("avc1.6e") || codecs.contains(".10.")
+        ) {
+            return 10
+        }
+        val transfer = format.colorInfo?.colorTransfer
+        if (transfer == C.COLOR_TRANSFER_HLG || transfer == C.COLOR_TRANSFER_ST2084) return 10
+        return 8
+    }
+
+    fun shouldApplyHlgFix(format: Format?, hlgFixMode: Int): Boolean {
+        if (hlgFixMode == HLG_FIX_OFF || format == null) return false
+        // If bitstream already explicitly declares HLG / PQ / DV, let native HDR pipeline handle it
+        if (isHdrFormat(format)) return false
+        return when (hlgFixMode) {
+            HLG_FIX_AUTO_10BIT -> detectBitDepth(format) >= 10
+            HLG_FIX_EXTENDED -> true
+            else -> false
+        }
+    }
+
+    fun colorSourceLabel(format: Format?, hlgFixActive: Boolean): String {
+        if (format == null) return ""
+        val tr = format.colorInfo?.colorTransfer ?: Format.NO_VALUE
+        val bit = detectBitDepth(format)
+        return when {
+            MimeTypes.VIDEO_DOLBY_VISION == format.sampleMimeType -> "码流声明 Dolby Vision"
+            tr == C.COLOR_TRANSFER_HLG -> "码流声明 HLG (${bit}bit)"
+            tr == C.COLOR_TRANSFER_ST2084 -> "码流声明 HDR10 (${bit}bit)"
+            hlgFixActive -> "无声明 (${bit}bit) · 已启用 HLG 修复"
+            tr == C.COLOR_TRANSFER_SDR -> "码流声明 SDR (${bit}bit)"
+            else -> "无声明 (${bit}bit) · 按 SDR 渲染"
+        }
+    }
+
+    fun shortVideoCodecTag(format: Format?): String {
+        if (format == null) return ""
+        val avs = AvsTsSupport.shortCodecTag(format)
+        if (avs.isNotEmpty()) return avs
+        val mime = format.sampleMimeType.orEmpty().lowercase(Locale.ROOT)
+        return when {
+            mime.contains("hevc") || mime.contains("h265") -> "HEVC"
+            mime.contains("avc") || mime.contains("h264") -> "H.264"
+            mime.contains("av01") -> "AV1"
+            mime.contains("vp9") -> "VP9"
+            mime.contains("mpeg2") -> "MPEG2"
+            mime.contains("dolby-vision") -> "DV"
+            else -> ""
+        }
+    }
+
+    fun shortDecoderName(decoderName: String?): String {
+        if (decoderName.isNullOrBlank()) return ""
+        // Keep concise recognizable vendor+codec identifier (e.g. "c2.amlogic.hevc", "c2.android.hevc")
+        return decoderName
+            .removeSuffix(".decoder")
+            .removeSuffix(".dec")
+            .take(26)
+    }
+
+    fun buildStreamDiagnostics(
+        format: Format?,
+        fallbackHeight: Int,
+        interlaced: Boolean,
+        deinterlaceMode: Int,
+        gpuDeinterlaceActive: Boolean,
+        videoSoftwareActive: Boolean,
+        videoDecoderName: String?,
+        audioFormat: Format?,
+        audioDecoderName: String?,
+        caps: DisplayHdrCaps,
+        hdrMode: Int,
+        hlgFixActive: Boolean,
+        sharpenMode: Int,
+    ): List<String> {
+        val height = format?.height?.takeIf { it > 0 } ?: fallbackHeight
+        if (height <= 0) return emptyList()
+        val chips = ArrayList<String>(10)
+
+        // 1. Resolution + scan + frame rate
+        val rawFps = format?.frameRate?.takeIf { it > 1f } ?: 0f
+        val scan = if (interlaced) "i" else "p"
+        val fpsNum = when {
+            interlaced && rawFps in 23.5f..30.5f -> (rawFps * 2f).roundToInt()
+            rawFps > 1f -> rawFps.roundToInt()
+            else -> 0
+        }
+        val resLabel = when {
+            height >= 2000 && fpsNum > 0 -> "4K ${fpsNum}fps"
+            height >= 2000 -> "4K"
+            fpsNum > 0 -> "${height}${scan}${fpsNum}"
+            else -> "${height}${scan}"
+        }
+        val codecTag = shortVideoCodecTag(format)
+        chips.add(if (codecTag.isNotEmpty()) "$resLabel $codecTag" else resLabel)
+
+        // 2. Bit depth + Color space + Transfer function
+        if (format != null) {
+            val bit = "${detectBitDepth(format)}bit"
+            val cs = when (format.colorInfo?.colorSpace) {
+                C.COLOR_SPACE_BT2020 -> "BT.2020"
+                C.COLOR_SPACE_BT709 -> "BT.709"
+                C.COLOR_SPACE_BT601 -> "BT.601"
+                else -> if (hlgFixActive) "BT.2020*" else "未声明"
+            }
+            val tr = when {
+                MimeTypes.VIDEO_DOLBY_VISION == format.sampleMimeType ->
+                    if (shouldToneMapToSdr(format, caps, hdrMode)) "DV→SDR" else "DV"
+                format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG ->
+                    if (shouldToneMapToSdr(format, caps, hdrMode)) "HLG→SDR" else "HLG"
+                format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 ->
+                    if (shouldToneMapToSdr(format, caps, hdrMode)) "PQ→SDR" else "HDR10"
+                hlgFixActive -> "无声明→HLG修复"
+                format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_SDR -> "SDR"
+                else -> "无声明"
+            }
+            chips.add("$bit · $cs · $tr")
+        }
+
+        // 3. Video decoder mode + decoder name
+        val decShort = shortDecoderName(videoDecoderName)
+        val decPrefix = if (videoSoftwareActive) "软解" else "硬解"
+        chips.add(if (decShort.isNotEmpty()) "$decPrefix $decShort" else decPrefix)
+
+        // 4. Active GPU / deinterlace / sharpen pipeline tags
+        if (gpuDeinterlaceActive) {
+            chips.add("GPU反交错")
+        } else if (interlaced && !videoSoftwareActive && deinterlaceMode != DEINTERLACE_OFF) {
+            chips.add("硬解反交错")
+        }
+        if (sharpenMode == SHARPEN_LIGHT) {
+            chips.add("CAS锐化·轻")
+        } else if (sharpenMode == SHARPEN_STANDARD) {
+            chips.add("CAS锐化")
+        }
+
+        // 5. Audio decoder info (only when DRA or software audio decoder active, to stay concise)
+        if (audioFormat != null && !audioDecoderName.isNullOrBlank()) {
+            val aLower = audioDecoderName.lowercase(Locale.ROOT)
+            if (aLower.contains("dra")) {
+                chips.add("DRA软解")
+            }
+        }
+        return chips
+    }
+
     fun isSoftwareCodecName(name: String?): Boolean {
         if (name.isNullOrBlank()) return false
         val lower = name.lowercase(Locale.ROOT)
@@ -959,6 +1125,159 @@ private class DeinterlaceShaderProgram(
                 float comb = abs(yCur - 0.5 * (yTop + yBot)) - 0.5 * abs(yTop - yBot);
                 float blend = smoothstep(0.025, 0.14, comb);
                 gl_FragColor = mix(cur, avg, blend);
+            }
+        """
+    }
+}
+
+/**
+ * Single-pass OpenGL ES 2.0 video enhancement shader combining:
+ * 1) Undeclared Chinese 4K IPTV HLG (10-bit or 8-bit) recovery:
+ *    Inverse ARIB STD-B67 HLG OETF -> HLG OOTF -> BT.2020-to-BT.709 gamut matrix ->
+ *    smooth highlight shoulder -> BT.709 gamma. Restores washed-out grey/pale IPTV 4K feeds.
+ * 2) Lightweight AMD FidelityFX CAS (Contrast Adaptive Sharpening) 5-tap cross kernel.
+ */
+@UnstableApi
+class VideoEnhanceGlEffect(
+    private val applyHlgFix: Boolean,
+    private val sharpenStrength: Float,
+) : GlEffect {
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
+        return VideoEnhanceShaderProgram(useHdr, applyHlgFix, sharpenStrength)
+    }
+}
+
+@UnstableApi
+private class VideoEnhanceShaderProgram(
+    useHdr: Boolean,
+    private val applyHlgFix: Boolean,
+    private val sharpenStrength: Float,
+) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity= */ 3) {
+
+    private val glProgram: GlProgram
+    private var texelX: Float = 1f / 1920f
+    private var texelY: Float = 1f / 1080f
+
+    init {
+        try {
+            glProgram = GlProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+            glProgram.setBufferAttribute(
+                "aFramePosition",
+                GlUtil.getNormalizedCoordinateBounds(),
+                GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE,
+            )
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e)
+        }
+    }
+
+    override fun configure(inputWidth: Int, inputHeight: Int): Size {
+        texelX = if (inputWidth > 0) 1f / inputWidth.toFloat() else 1f / 1920f
+        texelY = if (inputHeight > 0) 1f / inputHeight.toFloat() else 1f / 1080f
+        return Size(inputWidth, inputHeight)
+    }
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        try {
+            glProgram.use()
+            glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+            glProgram.setFloatUniform("uTexelX", texelX)
+            glProgram.setFloatUniform("uTexelY", texelY)
+            glProgram.setFloatUniform("uHlgFix", if (applyHlgFix) 1f else 0f)
+            glProgram.setFloatUniform("uSharpen", sharpenStrength.coerceIn(0f, 1f))
+            glProgram.bindAttributesAndUniforms()
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GlUtil.checkGlError()
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e, presentationTimeUs)
+        }
+    }
+
+    override fun release() {
+        super.release()
+        try {
+            glProgram.delete()
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e)
+        }
+    }
+
+    companion object {
+        private const val VERTEX_SHADER = """
+            attribute vec4 aFramePosition;
+            varying vec2 vTexSamplingCoord;
+            void main() {
+                gl_Position = aFramePosition;
+                vTexSamplingCoord = vec2(aFramePosition.x * 0.5 + 0.5, aFramePosition.y * 0.5 + 0.5);
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            precision highp float;
+            uniform sampler2D uTexSampler;
+            uniform float uTexelX;
+            uniform float uTexelY;
+            uniform float uHlgFix;
+            uniform float uSharpen;
+            varying vec2 vTexSamplingCoord;
+
+            float hlgInvOetf(float v) {
+                const float a = 0.17883277;
+                const float b = 0.28466892;
+                const float c = 0.55991073;
+                float x = clamp(v, 0.0, 1.0);
+                return (x <= 0.5) ? ((x * x) / 3.0) : ((exp((x - c) / a) + b) / 12.0);
+            }
+
+            vec3 applyHlgToSdr(vec3 srgbIn) {
+                vec3 lin = vec3(
+                    hlgInvOetf(srgbIn.r),
+                    hlgInvOetf(srgbIn.g),
+                    hlgInvOetf(srgbIn.b)
+                );
+                // ARIB STD-B67 OOTF (gamma ~ 1.2 for standard SDR display luminance)
+                float ys = max(dot(lin, vec3(0.2627, 0.6780, 0.0593)), 1e-5);
+                lin *= pow(ys, 0.20) * 2.15;
+
+                // BT.2020 -> BT.709 linear gamut conversion
+                vec3 bt709 = vec3(
+                     1.6605 * lin.r - 0.5876 * lin.g - 0.0728 * lin.b,
+                    -0.1246 * lin.r + 1.1329 * lin.g - 0.0083 * lin.b,
+                    -0.0182 * lin.r - 0.1006 * lin.g + 1.1187 * lin.b
+                );
+                bt709 = max(bt709, vec3(0.0));
+
+                // Smooth filmic highlight shoulder so specular whites never hard-clip
+                vec3 mapped = (bt709 * (1.0 + 0.22 * bt709)) / (1.0 + 0.95 * bt709);
+                return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+            }
+
+            void main() {
+                vec2 uv = vTexSamplingCoord;
+                vec4 c4 = texture2D(uTexSampler, uv);
+                vec3 col = c4.rgb;
+
+                // Lightweight AMD FidelityFX CAS (5-tap cross kernel)
+                if (uSharpen > 0.01) {
+                    vec3 n = texture2D(uTexSampler, vec2(uv.x, clamp(uv.y - uTexelY, 0.0, 1.0))).rgb;
+                    vec3 s = texture2D(uTexSampler, vec2(uv.x, clamp(uv.y + uTexelY, 0.0, 1.0))).rgb;
+                    vec3 w = texture2D(uTexSampler, vec2(clamp(uv.x - uTexelX, 0.0, 1.0), uv.y)).rgb;
+                    vec3 e = texture2D(uTexSampler, vec2(clamp(uv.x + uTexelX, 0.0, 1.0), uv.y)).rgb;
+
+                    vec3 minRgb = min(col, min(min(n, s), min(w, e)));
+                    vec3 maxRgb = max(col, max(max(n, s), max(w, e)));
+                    vec3 amp = clamp(min(minRgb, 1.0 - maxRgb) / max(maxRgb, vec3(1e-4)), 0.0, 1.0);
+                    amp = sqrt(amp);
+                    float peak = -1.0 / mix(8.0, 5.0, uSharpen);
+                    vec3 weight = amp * peak;
+                    col = clamp((col + (n + s + w + e) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);
+                }
+
+                if (uHlgFix > 0.5) {
+                    col = applyHlgToSdr(col);
+                }
+
+                gl_FragColor = vec4(col, c4.a);
             }
         """
     }
