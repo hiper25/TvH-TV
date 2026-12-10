@@ -170,10 +170,10 @@ fun TvGlyph(
                 drawCircle(tint, 1.15f * s, pt(4.5f, 18f))
             }
             "guide" -> {
-                drawRoundRect(tint, pt(3f, 4f), Size(18f * s, 16f * s), CornerRadius(2f * s), style = stroke)
-                drawLine(tint, pt(3f, 9f), pt(21f, 9f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(9.5f, 9f), pt(9.5f, 20f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(9.5f, 14.5f), pt(21f, 14.5f), stroke.width, StrokeCap.Round)
+                drawRoundRect(tint, pt(3.2f, 4.2f), Size(17.6f * s, 15.6f * s), CornerRadius(2.6f * s), style = stroke)
+                drawLine(tint, pt(4f, 9.2f), pt(20f, 9.2f), 1.55f * s, StrokeCap.Round)
+                drawLine(tint, pt(9.5f, 9.4f), pt(9.5f, 19.2f), 1.55f * s, StrokeCap.Round)
+                drawLine(tint, pt(9.8f, 14.4f), pt(20f, 14.4f), 1.55f * s, StrokeCap.Round)
             }
             "server" -> {
                 drawRoundRect(tint, pt(3f, 4f), Size(18f * s, 6.5f * s), CornerRadius(2f * s), style = stroke)
@@ -213,11 +213,11 @@ fun TvGlyph(
                 drawLine(tint, pt(20f, 10.5f), pt(20f, 13.5f), stroke.width, StrokeCap.Round)
             }
             "subtitle" -> {
-                drawRoundRect(tint, pt(3f, 5f), Size(18f * s, 14f * s), CornerRadius(2.2f * s), style = stroke)
-                drawLine(tint, pt(6.5f, 12.5f), pt(13.5f, 12.5f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(16f, 12.5f), pt(17.5f, 12.5f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(6.5f, 15.8f), pt(10.5f, 15.8f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(13f, 15.8f), pt(17.5f, 15.8f), stroke.width, StrokeCap.Round)
+                drawRoundRect(tint, pt(3.2f, 5f), Size(17.6f * s, 14f * s), CornerRadius(2.4f * s), style = stroke)
+                drawLine(tint, pt(6.5f, 11.8f), pt(13.2f, 11.8f), 1.55f * s, StrokeCap.Round)
+                drawLine(tint, pt(15.6f, 11.8f), pt(17.5f, 11.8f), 1.55f * s, StrokeCap.Round)
+                drawLine(tint, pt(6.5f, 15.2f), pt(10.4f, 15.2f), 1.55f * s, StrokeCap.Round)
+                drawLine(tint, pt(12.8f, 15.2f), pt(17.5f, 15.2f), 1.55f * s, StrokeCap.Round)
             }
             "deinterlace" -> {
                 // Clean progressive frame box with crisp scanline bars
@@ -293,10 +293,10 @@ fun TvGlyph(
             }
             "storage" -> {
                 // Clean local drive / storage box with status LED
-                drawRoundRect(tint, pt(3.2f, 5.2f), Size(17.6f * s, 13.6f * s), CornerRadius(2.6f * s), style = stroke)
-                drawLine(tint, pt(3.4f, 13.8f), pt(20.6f, 13.8f), stroke.width, StrokeCap.Round)
-                drawCircle(tint, 1.15f * s, pt(7f, 16.3f), style = Fill)
-                drawLine(tint, pt(11f, 16.3f), pt(17f, 16.3f), 1.5f * s, StrokeCap.Round)
+                drawRoundRect(tint, pt(3.2f, 4.8f), Size(17.6f * s, 14.4f * s), CornerRadius(2.6f * s), style = stroke)
+                drawLine(tint, pt(4f, 13.4f), pt(20f, 13.4f), 1.6f * s, StrokeCap.Round)
+                drawCircle(tint, 1.1f * s, pt(7f, 16.3f), style = Fill)
+                drawLine(tint, pt(10.8f, 16.3f), pt(17f, 16.3f), 1.5f * s, StrokeCap.Round)
             }
             "cloud" -> {
                 // Clean remote server / cloud outline
@@ -475,15 +475,15 @@ fun TvGlyph(
             "sync" -> {
                 drawArc(
                     color = tint,
-                    startAngle = 38f,
-                    sweepAngle = 284f,
+                    startAngle = 45f,
+                    sweepAngle = 275f,
                     useCenter = false,
                     topLeft = pt(4.8f, 4.8f),
                     size = Size(14.4f * s, 14.4f * s),
                     style = stroke,
                 )
                 path1.reset()
-                val a = pt(17.9f, 4.1f); val b = pt(17.7f, 7.6f); val c = pt(14.3f, 7.3f)
+                val a = pt(18f, 4.2f); val b = pt(17.6f, 7.5f); val c = pt(14.3f, 7.1f)
                 path1.moveTo(a.x, a.y); path1.lineTo(b.x, b.y); path1.lineTo(c.x, c.y)
                 drawPath(path1, tint, style = stroke)
             }
