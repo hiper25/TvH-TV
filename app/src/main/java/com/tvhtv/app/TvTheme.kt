@@ -20,6 +20,8 @@ import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 
 /**
@@ -41,9 +43,10 @@ object TvColors {
     val Accent = Color(0xFF5FA8F5)
     val OnAccent = Color(0xFF0A1320)
     val FocusBg = Color(0xE62E6EC2)
-    val FocusBorder = Color(0x998AC8FF)
+    val FocusBorder = Color(0xB393CEFF)
     val ActiveBg = Color(0x2E5FA8F5)
-    val PillBg = Color(0x22FFFFFF)
+    val PillBg = Color(0x1EFFFFFF)
+    val PillBorder = Color(0x28FFFFFF)
 
     // Crisp typography & hairline dividers
     val Text = Color(0xFFF2F5FA)
@@ -61,10 +64,12 @@ object TvColors {
 }
 
 object TvShapes {
-    val Panel = RoundedCornerShape(12.dp)
-    val Row = RoundedCornerShape(8.dp)
-    val Compact = RoundedCornerShape(6.dp)
-    val Track = RoundedCornerShape(2.dp)
+    val Panel = RoundedCornerShape(14.dp)
+    val Row = RoundedCornerShape(9.dp)
+    val Compact = RoundedCornerShape(7.dp)
+    val Badge = RoundedCornerShape(5.dp)
+    val Pill = RoundedCornerShape(999.dp)
+    val Track = RoundedCornerShape(3.dp)
 }
 
 private val EnigmaColorScheme = darkColorScheme(
@@ -88,14 +93,37 @@ private val EnigmaShapes = Shapes(
 
 @Suppress("DEPRECATION")
 private val EnigmaTypography = Typography().let { base ->
-    val clean = PlatformTextStyle(includeFontPadding = false)
+    // Reset Material3's 24.sp default lineHeight & disable font padding so CJK + Latin + Icons
+    // are dead-center vertically inside every pill, badge, button, and menu row.
+    val clean = TextStyle(
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+        lineHeight = TextUnit.Unspecified,
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.Both,
+        ),
+    )
+    fun TextStyle.cleaned(): TextStyle = copy(
+        lineHeight = TextUnit.Unspecified,
+        platformStyle = clean.platformStyle,
+        lineHeightStyle = clean.lineHeightStyle,
+    )
     base.copy(
-        bodyLarge = base.bodyLarge.merge(TextStyle(platformStyle = clean)),
-        bodyMedium = base.bodyMedium.merge(TextStyle(platformStyle = clean)),
-        bodySmall = base.bodySmall.merge(TextStyle(platformStyle = clean)),
-        labelLarge = base.labelLarge.merge(TextStyle(platformStyle = clean)),
-        labelMedium = base.labelMedium.merge(TextStyle(platformStyle = clean)),
-        labelSmall = base.labelSmall.merge(TextStyle(platformStyle = clean)),
+        displayLarge = base.displayLarge.cleaned(),
+        displayMedium = base.displayMedium.cleaned(),
+        displaySmall = base.displaySmall.cleaned(),
+        headlineLarge = base.headlineLarge.cleaned(),
+        headlineMedium = base.headlineMedium.cleaned(),
+        headlineSmall = base.headlineSmall.cleaned(),
+        titleLarge = base.titleLarge.cleaned(),
+        titleMedium = base.titleMedium.cleaned(),
+        titleSmall = base.titleSmall.cleaned(),
+        bodyLarge = base.bodyLarge.cleaned(),
+        bodyMedium = base.bodyMedium.cleaned(),
+        bodySmall = base.bodySmall.cleaned(),
+        labelLarge = base.labelLarge.cleaned(),
+        labelMedium = base.labelMedium.cleaned(),
+        labelSmall = base.labelSmall.cleaned(),
     )
 }
 
@@ -192,10 +220,11 @@ fun TvGlyph(
                 drawLine(tint, pt(13f, 15.8f), pt(17.5f, 15.8f), stroke.width, StrokeCap.Round)
             }
             "deinterlace" -> {
-                drawLine(tint, pt(4f, 6f), pt(20f, 6f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(6f, 10f), pt(18f, 10f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(4f, 14f), pt(20f, 14f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(6f, 18f), pt(18f, 18f), stroke.width, StrokeCap.Round)
+                // Clean progressive frame box with crisp scanline bars
+                drawRoundRect(tint, pt(3.2f, 5f), Size(17.6f * s, 14f * s), CornerRadius(2.4f * s), style = stroke)
+                drawLine(tint, pt(6.5f, 9.2f), pt(17.5f, 9.2f), 1.5f * s, StrokeCap.Round)
+                drawLine(tint, pt(6.5f, 12f), pt(17.5f, 12f), 1.5f * s, StrokeCap.Round)
+                drawLine(tint, pt(6.5f, 14.8f), pt(14.2f, 14.8f), 1.5f * s, StrokeCap.Round)
             }
             "hdr" -> {
                 drawCircle(tint, 4.5f * s, pt(12f, 12f), style = stroke)
@@ -222,33 +251,122 @@ fun TvGlyph(
             }
             "bell" -> {
                 path1.reset()
-                val b0 = pt(6f, 16.5f)
-                path1.moveTo(b0.x, b0.y)
+                path1.moveTo(pt(4.5f, 16.5f).x, pt(4.5f, 16.5f).y)
+                path1.lineTo(pt(6f, 14.5f).x, pt(6f, 14.5f).y)
                 path1.lineTo(pt(6f, 10.5f).x, pt(6f, 10.5f).y)
                 path1.cubicTo(
-                    pt(6f, 6.5f).x, pt(6f, 6.5f).y,
-                    pt(8.5f, 4.5f).x, pt(8.5f, 4.5f).y,
-                    pt(12f, 4.5f).x, pt(12f, 4.5f).y,
+                    pt(6f, 6.6f).x, pt(6f, 6.6f).y,
+                    pt(8.6f, 4.4f).x, pt(8.6f, 4.4f).y,
+                    pt(12f, 4.4f).x, pt(12f, 4.4f).y,
                 )
                 path1.cubicTo(
-                    pt(15.5f, 4.5f).x, pt(15.5f, 4.5f).y,
-                    pt(18f, 6.5f).x, pt(18f, 6.5f).y,
+                    pt(15.4f, 4.4f).x, pt(15.4f, 4.4f).y,
+                    pt(18f, 6.6f).x, pt(18f, 6.6f).y,
                     pt(18f, 10.5f).x, pt(18f, 10.5f).y,
                 )
-                path1.lineTo(pt(18f, 16.5f).x, pt(18f, 16.5f).y)
+                path1.lineTo(pt(18f, 14.5f).x, pt(18f, 14.5f).y)
+                path1.lineTo(pt(19.5f, 16.5f).x, pt(19.5f, 16.5f).y)
+                path1.close()
                 drawPath(path1, tint, style = stroke)
-                drawLine(tint, pt(4.2f, 16.5f), pt(19.8f, 16.5f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(10.2f, 19.6f), pt(13.8f, 19.6f), stroke.width, StrokeCap.Round)
+                drawArc(
+                    color = tint,
+                    startAngle = 15f,
+                    sweepAngle = 150f,
+                    useCenter = false,
+                    topLeft = pt(9.6f, 16.4f),
+                    size = Size(4.8f * s, 3.6f * s),
+                    style = stroke,
+                )
             }
             "record" -> {
                 drawCircle(tint, 8f * s, pt(12f, 12f), style = stroke)
                 drawCircle(tint, 4f * s, pt(12f, 12f), style = Fill)
             }
             "dvr" -> {
-                drawRoundRect(tint, pt(3f, 5.5f), Size(18f * s, 13f * s), CornerRadius(2.2f * s), style = stroke)
-                drawCircle(tint, 2.6f * s, pt(8.5f, 12f), style = stroke)
-                drawCircle(tint, 2.6f * s, pt(15.5f, 12f), style = stroke)
-                drawLine(tint, pt(8.5f, 14.6f), pt(15.5f, 14.6f), stroke.width, StrokeCap.Round)
+                // Sleek modern video playback library frame with centered play glyph
+                drawRoundRect(tint, pt(3f, 4.8f), Size(18f * s, 14.4f * s), CornerRadius(2.8f * s), style = stroke)
+                path1.reset()
+                val p1 = pt(10.2f, 8.8f); val p2 = pt(15.6f, 12f); val p3 = pt(10.2f, 15.2f)
+                path1.moveTo(p1.x, p1.y); path1.lineTo(p2.x, p2.y); path1.lineTo(p3.x, p3.y)
+                path1.close()
+                drawPath(path1, tint, style = Fill)
+            }
+            "storage" -> {
+                // Clean local drive / storage box with status LED
+                drawRoundRect(tint, pt(3.2f, 5.2f), Size(17.6f * s, 13.6f * s), CornerRadius(2.6f * s), style = stroke)
+                drawLine(tint, pt(3.4f, 13.8f), pt(20.6f, 13.8f), stroke.width, StrokeCap.Round)
+                drawCircle(tint, 1.15f * s, pt(7f, 16.3f), style = Fill)
+                drawLine(tint, pt(11f, 16.3f), pt(17f, 16.3f), 1.5f * s, StrokeCap.Round)
+            }
+            "cloud" -> {
+                // Clean remote server / cloud outline
+                path1.reset()
+                path1.moveTo(pt(7.2f, 17.5f).x, pt(7.2f, 17.5f).y)
+                path1.lineTo(pt(17.2f, 17.5f).x, pt(17.2f, 17.5f).y)
+                path1.cubicTo(
+                    pt(19.8f, 17.5f).x, pt(19.8f, 17.5f).y,
+                    pt(20.8f, 15.6f).x, pt(20.8f, 15.6f).y,
+                    pt(20.2f, 13.5f).x, pt(20.2f, 13.5f).y,
+                )
+                path1.cubicTo(
+                    pt(19.7f, 11.7f).x, pt(19.7f, 11.7f).y,
+                    pt(18.1f, 10.9f).x, pt(18.1f, 10.9f).y,
+                    pt(16.7f, 10.9f).x, pt(16.7f, 10.9f).y,
+                )
+                path1.cubicTo(
+                    pt(16.2f, 7.6f).x, pt(16.2f, 7.6f).y,
+                    pt(13.6f, 6.2f).x, pt(13.6f, 6.2f).y,
+                    pt(11f, 6.8f).x, pt(11f, 6.8f).y,
+                )
+                path1.cubicTo(
+                    pt(8.6f, 7.3f).x, pt(8.6f, 7.3f).y,
+                    pt(7.4f, 9.3f).x, pt(7.4f, 9.3f).y,
+                    pt(7.4f, 11.2f).x, pt(7.4f, 11.2f).y,
+                )
+                path1.cubicTo(
+                    pt(4.8f, 11.4f).x, pt(4.8f, 11.4f).y,
+                    pt(3.6f, 13.2f).x, pt(3.6f, 13.2f).y,
+                    pt(4.2f, 15.2f).x, pt(4.2f, 15.2f).y,
+                )
+                path1.cubicTo(
+                    pt(4.7f, 16.7f).x, pt(4.7f, 16.7f).y,
+                    pt(5.8f, 17.5f).x, pt(5.8f, 17.5f).y,
+                    pt(7.2f, 17.5f).x, pt(7.2f, 17.5f).y,
+                )
+                path1.close()
+                drawPath(path1, tint, style = stroke)
+            }
+            "chevron-left" -> {
+                path1.reset()
+                val c1 = pt(14.5f, 6.5f); val c2 = pt(9f, 12f); val c3 = pt(14.5f, 17.5f)
+                path1.moveTo(c1.x, c1.y); path1.lineTo(c2.x, c2.y); path1.lineTo(c3.x, c3.y)
+                drawPath(path1, tint, style = stroke)
+            }
+            "chevron-right" -> {
+                path1.reset()
+                val c1 = pt(9.5f, 6.5f); val c2 = pt(15f, 12f); val c3 = pt(9.5f, 17.5f)
+                path1.moveTo(c1.x, c1.y); path1.lineTo(c2.x, c2.y); path1.lineTo(c3.x, c3.y)
+                drawPath(path1, tint, style = stroke)
+            }
+            "fast-forward" -> {
+                path1.reset()
+                val a1 = pt(4.5f, 7.2f); val a2 = pt(11.2f, 12f); val a3 = pt(4.5f, 16.8f)
+                path1.moveTo(a1.x, a1.y); path1.lineTo(a2.x, a2.y); path1.lineTo(a3.x, a3.y); path1.close()
+                path2.reset()
+                val b1 = pt(12.2f, 7.2f); val b2 = pt(19f, 12f); val b3 = pt(12.2f, 16.8f)
+                path2.moveTo(b1.x, b1.y); path2.lineTo(b2.x, b2.y); path2.lineTo(b3.x, b3.y); path2.close()
+                drawPath(path1, tint, style = Fill)
+                drawPath(path2, tint, style = Fill)
+            }
+            "rewind" -> {
+                path1.reset()
+                val a1 = pt(19.5f, 7.2f); val a2 = pt(12.8f, 12f); val a3 = pt(19.5f, 16.8f)
+                path1.moveTo(a1.x, a1.y); path1.lineTo(a2.x, a2.y); path1.lineTo(a3.x, a3.y); path1.close()
+                path2.reset()
+                val b1 = pt(11.8f, 7.2f); val b2 = pt(5f, 12f); val b3 = pt(11.8f, 16.8f)
+                path2.moveTo(b1.x, b1.y); path2.lineTo(b2.x, b2.y); path2.lineTo(b3.x, b3.y); path2.close()
+                drawPath(path1, tint, style = Fill)
+                drawPath(path2, tint, style = Fill)
             }
             "recall" -> {
                 path1.reset()
@@ -289,25 +407,26 @@ fun TvGlyph(
                 drawPath(path1, tint, style = stroke)
             }
             "play" -> {
+                // Optically centered play triangle
                 path1.reset()
-                val p1 = pt(7.5f, 5.2f); val p2 = pt(18.5f, 12f); val p3 = pt(7.5f, 18.8f)
+                val p1 = pt(8.2f, 5.6f); val p2 = pt(18.6f, 12f); val p3 = pt(8.2f, 18.4f)
                 path1.moveTo(p1.x, p1.y); path1.lineTo(p2.x, p2.y); path1.lineTo(p3.x, p3.y)
                 path1.close()
                 drawPath(path1, tint, style = Fill)
             }
             "pause" -> {
-                drawLine(tint, pt(8.5f, 5.5f), pt(8.5f, 18.5f), 2.6f * s, StrokeCap.Round)
-                drawLine(tint, pt(15.5f, 5.5f), pt(15.5f, 18.5f), 2.6f * s, StrokeCap.Round)
+                drawRoundRect(tint, pt(6.8f, 5.5f), Size(3.4f * s, 13f * s), CornerRadius(1.2f * s), style = Fill)
+                drawRoundRect(tint, pt(13.8f, 5.5f), Size(3.4f * s, 13f * s), CornerRadius(1.2f * s), style = Fill)
             }
             "swap" -> {
-                drawLine(tint, pt(8f, 5f), pt(8f, 19f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(8.2f, 5.8f), pt(8.2f, 18.2f), stroke.width, StrokeCap.Round)
                 path1.reset()
-                val u1 = pt(5f, 8.2f); val u2 = pt(8f, 5f); val u3 = pt(11f, 8.2f)
+                val u1 = pt(5.4f, 8.6f); val u2 = pt(8.2f, 5.8f); val u3 = pt(11f, 8.6f)
                 path1.moveTo(u1.x, u1.y); path1.lineTo(u2.x, u2.y); path1.lineTo(u3.x, u3.y)
                 drawPath(path1, tint, style = stroke)
-                drawLine(tint, pt(16f, 5f), pt(16f, 19f), stroke.width, StrokeCap.Round)
+                drawLine(tint, pt(15.8f, 5.8f), pt(15.8f, 18.2f), stroke.width, StrokeCap.Round)
                 path2.reset()
-                val d1 = pt(13f, 15.8f); val d2 = pt(16f, 19f); val d3 = pt(19f, 15.8f)
+                val d1 = pt(13f, 15.4f); val d2 = pt(15.8f, 18.2f); val d3 = pt(18.6f, 15.4f)
                 path2.moveTo(d1.x, d1.y); path2.lineTo(d2.x, d2.y); path2.lineTo(d3.x, d3.y)
                 drawPath(path2, tint, style = stroke)
             }
@@ -328,19 +447,30 @@ fun TvGlyph(
                 drawCircle(tint, 1.15f * s, pt(12f, 16.4f), style = Fill)
             }
             "logo" -> {
-                drawRoundRect(tint, pt(3f, 5f), Size(18f * s, 14f * s), CornerRadius(2.4f * s), style = stroke)
-                drawCircle(tint, 1.55f * s, pt(8.5f, 9.8f), style = Fill)
+                // Clean rounded image frame with sun + smooth rolling horizon
+                drawRoundRect(tint, pt(3.2f, 5f), Size(17.6f * s, 14f * s), CornerRadius(2.8f * s), style = stroke)
+                drawCircle(tint, 1.5f * s, pt(8.2f, 9.4f), style = Fill)
                 path1.reset()
-                val p1 = pt(5.5f, 16.5f); val p2 = pt(10.2f, 12f); val p3 = pt(13.2f, 14.8f); val p4 = pt(15.6f, 11.6f); val p5 = pt(18.5f, 16.5f)
-                path1.moveTo(p1.x, p1.y); path1.lineTo(p2.x, p2.y); path1.lineTo(p3.x, p3.y); path1.lineTo(p4.x, p4.y); path1.lineTo(p5.x, p5.y)
+                path1.moveTo(pt(4.4f, 16.6f).x, pt(4.4f, 16.6f).y)
+                path1.cubicTo(
+                    pt(8f, 12.2f).x, pt(8f, 12.2f).y,
+                    pt(10.5f, 12.2f).x, pt(10.5f, 12.2f).y,
+                    pt(13.2f, 15.2f).x, pt(13.2f, 15.2f).y,
+                )
+                path1.cubicTo(
+                    pt(15f, 12.8f).x, pt(15f, 12.8f).y,
+                    pt(17.2f, 12.8f).x, pt(17.2f, 12.8f).y,
+                    pt(19.6f, 16.6f).x, pt(19.6f, 16.6f).y,
+                )
                 drawPath(path1, tint, style = stroke)
             }
             "remote" -> {
-                drawRoundRect(tint, pt(7f, 2.8f), Size(10f * s, 18.4f * s), CornerRadius(3f * s), style = stroke)
-                drawCircle(tint, 1.15f * s, pt(12f, 6.2f), style = Fill)
-                drawCircle(tint, 2.3f * s, pt(12f, 11.5f), style = stroke)
-                drawLine(tint, pt(10f, 16.2f), pt(14f, 16.2f), stroke.width, StrokeCap.Round)
-                drawLine(tint, pt(10f, 18.6f), pt(14f, 18.6f), stroke.width, StrokeCap.Round)
+                // Minimalist modern TV remote silhouette
+                drawRoundRect(tint, pt(7.2f, 3f), Size(9.6f * s, 18f * s), CornerRadius(3.4f * s), style = stroke)
+                drawCircle(tint, 1.05f * s, pt(10.2f, 6.2f), style = Fill)
+                drawCircle(tint, 2.4f * s, pt(12f, 11.4f), style = stroke)
+                drawCircle(tint, 0.85f * s, pt(12f, 11.4f), style = Fill)
+                drawLine(tint, pt(9.8f, 16.8f), pt(14.2f, 16.8f), 1.6f * s, StrokeCap.Round)
             }
             "sync" -> {
                 drawArc(

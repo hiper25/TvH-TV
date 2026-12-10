@@ -441,7 +441,7 @@ private fun InfobarOsd(
         // Extract concise codec + channel spec (e.g. "AC3 5.1", "AAC", "MP2", "EAC3 5.1")
         val tokens = raw.split(' ').filter { it.isNotBlank() }
         val codecIdx = tokens.indexOfFirst {
-            it == "AC3" || it == "EAC3" || it == "AAC" || it == "MP2" || it == "DTS" || it == "OPUS" || it == "FLAC"
+            it == "AC3" || it == "EAC3" || it == "AAC" || it == "MP2" || it == "DTS" || it == "DRA" || it == "OPUS" || it == "FLAC"
         }
         if (codecIdx >= 0) tokens.drop(codecIdx).joinToString(" ") else ""
     }
@@ -551,8 +551,9 @@ private fun InfobarOsd(
                         val isSubOn = badge == subBadge && selectedSub != null
                         val isSoft = badge == "软解"
                         Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .clip(TvShapes.Track)
+                                .clip(TvShapes.Badge)
                                 .background(
                                     when {
                                         isPrimarySpec -> TvColors.ActiveBg
@@ -561,7 +562,8 @@ private fun InfobarOsd(
                                         else -> TvColors.PillBg
                                     },
                                 )
-                                .padding(horizontal = 5.5.dp, vertical = 1.8.dp),
+                                .border(0.6.dp, TvColors.Edge, TvShapes.Badge)
+                                .padding(horizontal = 6.dp, vertical = 2.5.dp),
                         ) {
                             Text(
                                 text = badge,
@@ -726,7 +728,7 @@ private fun RecordingInfobarOsd(
         val raw = selectedAudio?.label.orEmpty()
         val tokens = raw.split(' ').filter { it.isNotBlank() }
         val codecIdx = tokens.indexOfFirst {
-            it == "AC3" || it == "EAC3" || it == "AAC" || it == "MP2" || it == "DTS" || it == "OPUS" || it == "FLAC"
+            it == "AC3" || it == "EAC3" || it == "AAC" || it == "MP2" || it == "DTS" || it == "DRA" || it == "OPUS" || it == "FLAC"
         }
         if (codecIdx >= 0) tokens.drop(codecIdx).joinToString(" ") else ""
     }
@@ -758,11 +760,11 @@ private fun RecordingInfobarOsd(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .height(96.dp)
+            .height(104.dp)
             .clip(TvShapes.Panel)
             .background(TvColors.Surface)
             .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
-            .padding(horizontal = 18.dp, vertical = 10.dp),
+            .padding(horizontal = 18.dp, vertical = 12.dp),
     ) {
         // Left: Play/Pause Status + DVR Tag + Channel Logo/Name + Video/Audio/Sub Tech Badges
         Row(
@@ -790,10 +792,12 @@ private fun RecordingInfobarOsd(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(TvShapes.Track)
+                            .clip(TvShapes.Badge)
                             .background(if (isPaused) Color(0x2EE8BE5A) else Color(0x2EF87171))
-                            .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                            .border(0.6.dp, if (isPaused) Color(0x55E8BE5A) else Color(0x55F87171), TvShapes.Badge)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         Text(
                             text = if (isPaused) "已暂停" else "回放",
@@ -841,11 +845,12 @@ private fun RecordingInfobarOsd(
                                 else -> TvColors.TextSub
                             }
                             Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .clip(TvShapes.Track)
+                                    .clip(TvShapes.Badge)
                                     .background(bg)
-                                    .border(0.6.dp, TvColors.Edge, TvShapes.Track)
-                                    .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
+                                    .border(0.6.dp, TvColors.Edge, TvShapes.Badge)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
                             ) {
                                 Text(
                                     text = badge,
@@ -863,7 +868,7 @@ private fun RecordingInfobarOsd(
 
         HairlineVertical(height = 48.dp, horizontalPadding = 16.dp)
 
-        // Center: Recording Title + Steady Scrub Delta + Smooth Seekbar + Time Readout + Legend
+        // Center: Recording Title + Modern Scrub Capsule + Smooth Seekbar + Time Readout + Legend
         Column(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.weight(1f),
@@ -872,7 +877,7 @@ private fun RecordingInfobarOsd(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(22.dp),
+                    .height(24.dp),
             ) {
                 Text(
                     text = entry.title,
@@ -885,20 +890,31 @@ private fun RecordingInfobarOsd(
                 )
                 if (isScrubbing) {
                     Spacer(Modifier.width(8.dp))
-                    val sign = if (seekDeltaMs > 0L) "+" else "-"
-                    val deltaLabel = (if (seekDeltaMs > 0L) "快进 " else "快退 ") + sign + formatDurationClock(kotlin.math.abs(seekDeltaMs))
-                    Box(
-                        contentAlignment = Alignment.Center,
+                    val forward = seekDeltaMs > 0L
+                    val deltaAccent = if (forward) TvColors.Accent else TvColors.Fav
+                    val deltaBg = if (forward) Color(0x305FA8F5) else Color(0x30E8BE5A)
+                    val deltaBorder = if (forward) Color(0x705FA8F5) else Color(0x70E8BE5A)
+                    val deltaLabel = (if (forward) "+" else "-") + formatDurationClock(kotlin.math.abs(seekDeltaMs))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
                         modifier = Modifier
-                            .height(20.dp)
-                            .clip(TvShapes.Track)
-                            .background(if (seekDeltaMs > 0L) Color(0x335FA8F5) else Color(0x33E8BE5A))
-                            .padding(horizontal = 6.dp),
+                            .height(22.dp)
+                            .clip(TvShapes.Pill)
+                            .background(deltaBg)
+                            .border(0.8.dp, deltaBorder, TvShapes.Pill)
+                            .padding(horizontal = 9.dp),
                     ) {
+                        TvGlyph(
+                            name = if (forward) "fast-forward" else "rewind",
+                            tint = deltaAccent,
+                            modifier = Modifier.size(11.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             text = deltaLabel,
-                            color = if (seekDeltaMs > 0L) TvColors.Accent else TvColors.Fav,
-                            fontSize = 10.5.sp,
+                            color = deltaAccent,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                         )
@@ -956,18 +972,18 @@ private fun RecordingInfobarOsd(
                 )
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
 
-            Box(
-                contentAlignment = Alignment.CenterStart,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(14.dp),
+                    .height(16.dp),
             ) {
                 Text(
                     text = "OK 暂停/继续   ·   ←/→ 拉动进度（长按加速）   ·   菜单 音轨/字幕/画幅   ·   连按两次返回回直播",
                     color = TvColors.TextMuted,
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1020,10 +1036,12 @@ private fun ProgramAlertCard(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .clip(TvShapes.Track)
+                    .clip(TvShapes.Badge)
                     .background(if (alert.isReminder) Color(0x2AE8BE5A) else TvColors.ActiveBg)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .border(0.6.dp, if (alert.isReminder) Color(0x55E8BE5A) else Color(0x555FA8F5), TvShapes.Badge)
+                    .padding(horizontal = 6.5.dp, vertical = 2.5.dp),
             ) {
                 Text(
                     text = when {
@@ -1498,11 +1516,12 @@ private fun ChannelRow(
                 if (!sourceBadge.isNullOrEmpty()) {
                     Spacer(Modifier.width(5.dp))
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .widthIn(max = 58.dp)
-                            .clip(TvShapes.Track)
+                            .clip(TvShapes.Badge)
                             .background(if (isFocused) Color(0x33FFFFFF) else TvColors.PillBg)
-                            .padding(horizontal = 4.5.dp, vertical = 1.dp),
+                            .padding(horizontal = 5.dp, vertical = 1.5.dp),
                     ) {
                         Text(
                             text = sourceBadge,
@@ -1666,7 +1685,7 @@ private fun EnigmaEpgOsd(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp)
+                .height(38.dp)
                 .background(TvColors.SurfaceHeader)
                 .padding(horizontal = 14.dp),
         ) {
@@ -1686,19 +1705,29 @@ private fun EnigmaEpgOsd(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            CompactPill("‹ 前一天", prevBtnReq) { actions.shiftGuideDay(-1) }
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = dayLabel,
-                color = TvColors.Accent,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
-            Spacer(Modifier.width(8.dp))
-            CompactPill("后一天 ›", nextBtnReq) { actions.shiftGuideDay(1) }
+            CompactPill("前一天", prevBtnReq, leadingIcon = "chevron-left") { actions.shiftGuideDay(-1) }
             Spacer(Modifier.width(6.dp))
-            CompactPill("刷新", refreshBtnReq) { actions.refreshGuide() }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .height(26.dp)
+                    .clip(TvShapes.Pill)
+                    .background(TvColors.ActiveBg)
+                    .border(0.6.dp, Color(0x455FA8F5), TvShapes.Pill)
+                    .padding(horizontal = 10.dp),
+            ) {
+                Text(
+                    text = dayLabel,
+                    color = TvColors.Accent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            CompactPill("后一天", nextBtnReq, trailingIcon = "chevron-right") { actions.shiftGuideDay(1) }
+            Spacer(Modifier.width(6.dp))
+            CompactPill("刷新", refreshBtnReq, leadingIcon = "sync") { actions.refreshGuide() }
             Spacer(Modifier.width(12.dp))
             Text(
                 text = clockLabel,
@@ -2150,8 +2179,9 @@ private fun EpgInlineDetail(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .clip(TvShapes.Track)
+                    .clip(TvShapes.Pill)
                     .background(
                         when {
                             isAiring -> TvColors.ActiveBg
@@ -2161,7 +2191,17 @@ private fun EpgInlineDetail(
                             else -> TvColors.PillBg
                         },
                     )
-                    .padding(horizontal = 7.dp, vertical = 2.5.dp),
+                    .border(
+                        0.6.dp,
+                        when {
+                            isAiring -> Color(0x555FA8F5)
+                            effectiveRecorded -> Color(0x55F87171)
+                            isReminded -> Color(0x55E8BE5A)
+                            else -> TvColors.Edge
+                        },
+                        TvShapes.Pill,
+                    )
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
             ) {
                 Text(
                     text = statusText,
@@ -2307,16 +2347,23 @@ private fun IconActionPill(
         icon == "record" -> TvColors.Error
         else -> TvColors.Fav
     }
+    val borderColor = when {
+        isFocused -> TvColors.FocusBorder
+        active -> activeColor.copy(alpha = 0.55f)
+        else -> TvColors.PillBorder
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
         modifier = Modifier
-            .height(27.dp)
-            .clip(TvShapes.Compact)
+            .height(29.dp)
+            .clip(TvShapes.Pill)
             .background(bg)
+            .border(if (isFocused) 1.1.dp else 0.7.dp, borderColor, TvShapes.Pill)
             .focusRequester(focusRequester)
             .onFocusChanged { isFocused = it.isFocused }
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 11.dp),
     ) {
         TvGlyph(icon, iconTint, Modifier.size(12.dp))
         if (secondIcon != null) {
@@ -2383,7 +2430,7 @@ private fun RecordingsOsd(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
-            CompactPill("刷新", refreshReq) { actions.refreshRecordings() }
+            CompactPill("刷新", refreshReq, leadingIcon = "sync") { actions.refreshRecordings() }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(TvColors.Hairline))
 
@@ -2932,10 +2979,11 @@ private fun SourcesManagerOsd(
                         .padding(horizontal = 10.dp),
                 ) {
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(TvShapes.Track)
+                            .clip(TvShapes.Badge)
                             .background(Color(0x285FA8F5))
-                            .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                            .padding(horizontal = 5.5.dp, vertical = 2.dp),
                     ) {
                         Text("TVH", color = TvColors.Accent, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
                     }
@@ -3036,8 +3084,9 @@ private fun SourceToggleRow(
             .padding(horizontal = 10.dp),
     ) {
         Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
-                .clip(TvShapes.Track)
+                .clip(TvShapes.Badge)
                 .background(
                     when {
                         isFocused -> Color(0x33FFFFFF)
@@ -3045,7 +3094,7 @@ private fun SourceToggleRow(
                         else -> Color(0x285FA8F5)
                     },
                 )
-                .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
+                .padding(horizontal = 6.dp, vertical = 2.dp),
         ) {
             Text(
                 text = if (source.isFile) "本地" else "链接",
@@ -3080,8 +3129,9 @@ private fun SourceToggleRow(
         }
         Spacer(Modifier.width(10.dp))
         Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
-                .clip(TvShapes.Track)
+                .clip(TvShapes.Pill)
                 .background(
                     when {
                         isFocused -> Color(0x33FFFFFF)
@@ -3089,7 +3139,8 @@ private fun SourceToggleRow(
                         else -> TvColors.PillBg
                     },
                 )
-                .padding(horizontal = 7.dp, vertical = 2.dp),
+                .border(0.6.dp, if (isFocused) TvColors.FocusBorder else TvColors.Edge, TvShapes.Pill)
+                .padding(horizontal = 8.dp, vertical = 2.5.dp),
         ) {
             Text(
                 text = if (source.enabled) "已启用" else "已停用",
@@ -4054,6 +4105,8 @@ private fun CompactPill(
     text: String,
     focusRequester: FocusRequester,
     primary: Boolean = false,
+    leadingIcon: String? = null,
+    trailingIcon: String? = null,
     onClick: () -> Unit,
 ) {
     var isFocused by remember { mutableStateOf(false) }
@@ -4063,24 +4116,40 @@ private fun CompactPill(
         isFocused -> TvColors.FocusBg
         else -> TvColors.PillBg
     }
-    Box(
-        contentAlignment = Alignment.Center,
+    val fg = if (primary) TvColors.OnAccent else TvColors.Text
+    val borderColor = when {
+        isFocused -> TvColors.FocusBorder
+        primary -> Color(0x885FA8F5)
+        else -> TvColors.PillBorder
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
         modifier = Modifier
-            .height(26.dp)
-            .clip(TvShapes.Compact)
+            .height(27.dp)
+            .clip(TvShapes.Pill)
             .background(bg)
+            .border(if (isFocused) 1.1.dp else 0.7.dp, borderColor, TvShapes.Pill)
             .focusRequester(focusRequester)
             .onFocusChanged { isFocused = it.isFocused }
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp),
     ) {
+        if (leadingIcon != null) {
+            TvGlyph(leadingIcon, fg, Modifier.size(11.dp))
+            Spacer(Modifier.width(4.dp))
+        }
         Text(
             text = text,
-            color = if (primary) TvColors.OnAccent else TvColors.Text,
+            color = fg,
             fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = if (primary || isFocused) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
         )
+        if (trailingIcon != null) {
+            Spacer(Modifier.width(4.dp))
+            TvGlyph(trailingIcon, fg, Modifier.size(11.dp))
+        }
     }
 }
 
@@ -4100,6 +4169,11 @@ private fun ActionButton(
         isFocused -> TvColors.FocusBg
         else -> TvColors.PillBg
     }
+    val borderColor = when {
+        isFocused -> TvColors.FocusBorder
+        primary -> Color(0x885FA8F5)
+        else -> TvColors.PillBorder
+    }
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -4107,6 +4181,7 @@ private fun ActionButton(
             .height(36.dp)
             .clip(TvShapes.Row)
             .background(bg)
+            .border(if (isFocused) 1.2.dp else 0.7.dp, borderColor, TvShapes.Row)
             .focusRequester(focusRequester)
             .onFocusChanged { isFocused = it.isFocused }
             .clickable(onClick = onClick),
