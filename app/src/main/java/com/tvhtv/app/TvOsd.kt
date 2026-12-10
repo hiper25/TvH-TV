@@ -196,9 +196,9 @@ fun TvOsdOverlay(
             EnigmaEpgOsd(state = state, actions = actions)
         }
 
-        // 3b. Tvheadend DVR Recordings Playback Overlay
+        // 3b. Unified Recordings Playback Overlay (Tvheadend Remote + Local Storage)
         AnimatedVisibility(
-            visible = state.hasTvheadend && state.osd == OsdMode.RECORDINGS,
+            visible = state.osd == OsdMode.RECORDINGS,
             enter = EpgEnter,
             exit = EpgExit,
             modifier = Modifier
@@ -538,6 +538,27 @@ private fun InfobarOsd(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    if (state.localRecordingChannelId != null) {
+                        Spacer(Modifier.width(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(TvShapes.Pill)
+                                .background(Color(0x33F87171))
+                                .border(0.6.dp, Color(0x70F87171), TvShapes.Pill)
+                                .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                        ) {
+                            TvGlyph("record", TvColors.Error, Modifier.size(9.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "本地录制中",
+                                color = TvColors.Error,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.height(5.dp))
@@ -2479,7 +2500,7 @@ private fun RecordingsOsd(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(20.dp),
             ) {
                 Text(
-                    text = if (state.loadingDvr) "正在读取 Tvheadend 录像列表…" else "暂无预约或已完成的录像（可在节目单详情中一键录制）",
+                    text = if (state.loadingDvr) "正在读取录像列表…" else "暂无录像（可在菜单中一键开始录制，或在节目单详情中预约录制）",
                     color = TvColors.TextMuted,
                     fontSize = 12.5.sp,
                 )
@@ -2535,6 +2556,7 @@ private fun RecordingRow(
             "${fmtDay.format(Date(entry.start * 1000L))} ${formatClock(entry.start)}–${formatClock(entry.stop)}"
         } else ""
     }
+    val isLocal = LocalRecorder.isLocalUuid(entry.uuid)
     val statusLabel = when {
         entry.recording -> "录制中"
         entry.finished -> "已完成"
@@ -2582,15 +2604,44 @@ private fun RecordingRow(
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = entry.title,
-                color = TvColors.Text,
-                fontSize = 13.sp,
-                fontWeight = if (isFocused || isPlaying) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(1.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clip(TvShapes.Badge)
+                        .background(
+                            when {
+                                isFocused -> Color(0x33FFFFFF)
+                                isLocal -> Color(0x2AE8BE5A)
+                                else -> Color(0x285FA8F5)
+                            },
+                        )
+                        .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                ) {
+                    Text(
+                        text = if (isLocal) "本地" else "远端",
+                        color = when {
+                            isFocused -> TvColors.Text
+                            isLocal -> TvColors.Fav
+                            else -> TvColors.Accent
+                        },
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = entry.title,
+                    color = TvColors.Text,
+                    fontSize = 13.sp,
+                    fontWeight = if (isFocused || isPlaying) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = listOf(entry.channelName, timeText).filter { it.isNotEmpty() }.joinToString("  ·  "),
                 color = if (isFocused) TvColors.TextFocusSub else TvColors.TextMuted,
@@ -2696,18 +2747,16 @@ private fun RightMenuOsd(
                     valueColor = TvColors.TextMuted,
                     onClick = { actions.setOsd(OsdMode.INFOBAR) },
                 )
-                if (state.hasTvheadend) {
-                    val playableCount = remember(state.dvrEntries) {
-                        state.dvrEntries.count { it.finished || it.recording }
-                    }
-                    MenuRow(
-                        icon = "dvr",
-                        label = "切换其他录像",
-                        value = if (playableCount > 0) "$playableCount 条" else null,
-                        valueColor = TvColors.Accent,
-                        onClick = actions::openRecordings,
-                    )
+                val playableCount = remember(state.dvrEntries) {
+                    state.dvrEntries.count { it.finished || it.recording }
                 }
+                MenuRow(
+                    icon = "dvr",
+                    label = "切换其他录像",
+                    value = if (playableCount > 0) "$playableCount 条" else null,
+                    valueColor = TvColors.Accent,
+                    onClick = actions::openRecordings,
+                )
             } else {
                 MenuRow(
                     icon = "list",
@@ -2720,18 +2769,33 @@ private fun RightMenuOsd(
                     label = "电子节目单",
                     onClick = { actions.openEpg(null) },
                 )
-                if (state.hasTvheadend) {
-                    val playableCount = remember(state.dvrEntries) {
-                        state.dvrEntries.count { it.finished || it.recording }
-                    }
+                val isLocalRecActive = state.localRecordingChannelId != null
+                if (state.tuned != null) {
+                    val recElapsed = if (isLocalRecActive && state.localRecordingStartedSec > 0L) {
+                        formatDurationClock(((state.clockEpochSec - state.localRecordingStartedSec).coerceAtLeast(0L)) * 1000L)
+                    } else null
                     MenuRow(
-                        icon = "dvr",
-                        label = "录制回看",
-                        value = if (playableCount > 0) "$playableCount 条" else null,
-                        valueColor = TvColors.Accent,
-                        onClick = actions::openRecordings,
+                        icon = "record",
+                        label = if (isLocalRecActive) "停止录制" else "立即录制当前频道",
+                        value = when {
+                            isLocalRecActive -> recElapsed ?: "录制中"
+                            state.effectiveRecordMode() == TvUiState.RECORD_MODE_LOCAL -> "存本地"
+                            else -> "存远端"
+                        },
+                        valueColor = if (isLocalRecActive) TvColors.Error else TvColors.Accent,
+                        onClick = actions::toggleLiveRecording,
                     )
                 }
+                val playableCount = remember(state.dvrEntries) {
+                    state.dvrEntries.count { it.finished || it.recording }
+                }
+                MenuRow(
+                    icon = "dvr",
+                    label = "录制回看",
+                    value = if (playableCount > 0) "$playableCount 条" else null,
+                    valueColor = TvColors.Accent,
+                    onClick = actions::openRecordings,
+                )
                 MenuRow(
                     icon = "info",
                     label = "当前节目信息",
@@ -2833,6 +2897,20 @@ private fun RightMenuOsd(
                 onLeft = { actions.cycleHdrMode(-1) },
                 onRight = { actions.cycleHdrMode(1) },
                 onClick = { actions.cycleHdrMode(1) },
+            )
+            val effRecordMode = state.effectiveRecordMode()
+            MenuRow(
+                icon = if (effRecordMode == TvUiState.RECORD_MODE_LOCAL) "storage" else "cloud",
+                label = "录制方式",
+                value = if (state.hasTvheadend) {
+                    TvUiState.RECORD_MODE_LABELS.getOrElse(effRecordMode) { "Tvheadend 远端" }
+                } else {
+                    "本地存储"
+                },
+                valueColor = TvColors.Accent,
+                onLeft = { actions.cycleRecordMode(-1) },
+                onRight = { actions.cycleRecordMode(1) },
+                onClick = { actions.cycleRecordMode(1) },
             )
             MenuRow(
                 icon = "swap",

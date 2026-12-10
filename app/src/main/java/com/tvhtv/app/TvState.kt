@@ -99,6 +99,10 @@ data class TvUiState(
     val audioDecoderMode: Int = 0,
     val videoDecoderPerChannel: Boolean = false,
     val audioDecoderPerChannel: Boolean = false,
+    val recordMode: Int = RECORD_MODE_REMOTE,
+    val localRecordingChannelId: String? = null,
+    val localRecordingChannelName: String? = null,
+    val localRecordingStartedSec: Long = 0L,
     val zapDirection: Int = ZAP_DOWN_NEXT,
     val backRecallEnabled: Boolean = true,
     val digitTimeoutMs: Int = 2500,
@@ -137,6 +141,8 @@ data class TvUiState(
         const val VIDEO_DECODER_SOFTWARE = 1
         const val AUDIO_DECODER_SOFTWARE = 0
         const val AUDIO_DECODER_HARDWARE = 1
+        const val RECORD_MODE_REMOTE = 0
+        const val RECORD_MODE_LOCAL = 1
         const val ZAP_DOWN_NEXT = 0
         const val ZAP_UP_NEXT = 1
         const val M3U_GROUP_MERGE = 0
@@ -146,6 +152,7 @@ data class TvUiState(
         val HDR_LABELS = listOf("自动适配", "强制转SDR", "原生HDR")
         val VIDEO_DECODER_LABELS = listOf("硬解优先", "软解优先")
         val AUDIO_DECODER_LABELS = listOf("软解优先", "硬解优先")
+        val RECORD_MODE_LABELS = listOf("Tvheadend 远端", "本地存储")
         val ZAP_DIRECTION_LABELS = listOf("下键下一台", "上键下一台")
         val M3U_GROUP_LABELS = listOf("按内容融合", "按来源隔离")
         val DIGIT_TIMEOUT_OPTIONS = listOf(1500, 2500, 3500, 5000)
@@ -153,6 +160,8 @@ data class TvUiState(
         val REMINDER_LEAD_OPTIONS = listOf(0, 1, 2, 5)
         fun reminderLeadLabel(min: Int): String = if (min <= 0) "准点" else "提前 ${min} 分钟"
     }
+
+    fun effectiveRecordMode(): Int = if (hasTvheadend) recordMode else RECORD_MODE_LOCAL
 
     fun favoriteKey(channel: Tvheadend.Channel): String {
         val scope = savedAddress.ifEmpty {
@@ -172,7 +181,6 @@ data class TvUiState(
         reminders.contains(reminderKey(program))
 
     fun dvrEntryFor(program: Tvheadend.Program): Tvheadend.DvrEntry? {
-        if (!hasTvheadend) return null
         return dvrEntries.firstOrNull { entry ->
             (entry.scheduled || entry.recording) && (
                 (entry.eventId.isNotEmpty() && entry.eventId == program.id)
@@ -183,13 +191,18 @@ data class TvUiState(
 
     fun isDvrScheduled(program: Tvheadend.Program): Boolean =
         dvrEntryFor(program) != null
+            || (localRecordingChannelId == program.channelId && program.start <= clockEpochSec && program.end > clockEpochSec)
 
-    fun canDvrRecord(program: Tvheadend.Program): Boolean =
-        hasTvheadend
+    fun canDvrRecord(program: Tvheadend.Program): Boolean {
+        val isAiring = program.start <= clockEpochSec && program.end > clockEpochSec
+        if (effectiveRecordMode() == RECORD_MODE_LOCAL || program.channelId.startsWith("m3u_")) {
+            return isAiring
+        }
+        return hasTvheadend
             && program.id.isNotEmpty()
-            && !program.channelId.startsWith("m3u_")
             && !program.id.startsWith("xmltv_")
             && program.id.all { it.isDigit() }
+    }
 
     fun categories(): List<Pair<String, String>> {
         val map = LinkedHashMap<String, String>()
@@ -260,6 +273,8 @@ interface TvActions {
     fun cycleHdrMode(delta: Int)
     fun cycleVideoDecoderMode(delta: Int)
     fun cycleAudioDecoderMode(delta: Int)
+    fun cycleRecordMode(delta: Int)
+    fun toggleLiveRecording()
     fun cycleZapDirection(delta: Int)
     fun toggleBackRecall()
     fun cycleDigitTimeout(delta: Int)

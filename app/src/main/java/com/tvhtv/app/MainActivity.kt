@@ -54,6 +54,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -72,6 +73,7 @@ class MainActivity : ComponentActivity(), TvActions {
     private val worker = Executors.newFixedThreadPool(3)
 
     private lateinit var prefs: SharedPreferences
+    private lateinit var localRecorder: LocalRecorder
     private var displayHdrCaps = BroadcastVideo.DisplayHdrCaps()
     private var hasHardwareTvDeinterlacer: Boolean = false
     private var subtitlesEnabled: Boolean = true
@@ -195,8 +197,12 @@ class MainActivity : ComponentActivity(), TvActions {
             val st = uiState
             var nextState = st
             // Avoid recomposing Compose OSD unless a time-bearing OSD (Infobar/EPG) needs a 30s tick
+            val recordingTick = st.localRecordingChannelId != null
+                && (st.osd == OsdMode.MENU || st.osd == OsdMode.INFOBAR)
             val needsClockTick = st.osd == OsdMode.INFOBAR || st.osd == OsdMode.EPG
-            if (needsClockTick && now / 30L != st.clockEpochSec / 30L) {
+            if ((recordingTick && now != st.clockEpochSec)
+                || (needsClockTick && now / 30L != st.clockEpochSec / 30L)
+            ) {
                 nextState = nextState.copy(clockEpochSec = now)
             }
             val tuned = st.tuned
@@ -289,6 +295,7 @@ class MainActivity : ComponentActivity(), TvActions {
         displayHdrCaps = BroadcastVideo.probeDisplayHdrCaps(this)
         hasHardwareTvDeinterlacer = BroadcastVideo.hasHardwareTvDeinterlacer(this)
         prefs = getSharedPreferences("tvh", MODE_PRIVATE)
+        localRecorder = LocalRecorder(this)
         val savedAddress = prefs.getString("address", "").orEmpty()
         val savedUser = prefs.getString("user", "").orEmpty()
         val savedPassword = prefs.getString("password", "").orEmpty()
@@ -303,6 +310,8 @@ class MainActivity : ComponentActivity(), TvActions {
             .coerceIn(0, TvUiState.VIDEO_DECODER_LABELS.lastIndex)
         val savedAudioDecoderMode = prefs.getInt("audio_decoder_mode", BroadcastVideo.AUDIO_DECODER_SOFTWARE)
             .coerceIn(0, TvUiState.AUDIO_DECODER_LABELS.lastIndex)
+        val savedRecordMode = prefs.getInt("record_mode", TvUiState.RECORD_MODE_REMOTE)
+            .coerceIn(0, TvUiState.RECORD_MODE_LABELS.lastIndex)
         val savedZapDirection = prefs.getInt("zap_direction", TvUiState.ZAP_DOWN_NEXT)
             .coerceIn(0, TvUiState.ZAP_DIRECTION_LABELS.lastIndex)
         val savedBackRecall = prefs.getBoolean("back_recall_enabled", true)
@@ -356,6 +365,7 @@ class MainActivity : ComponentActivity(), TvActions {
             hdrMode = savedHdrMode,
             videoDecoderMode = savedVideoDecoderMode,
             audioDecoderMode = savedAudioDecoderMode,
+            recordMode = savedRecordMode,
             zapDirection = savedZapDirection,
             backRecallEnabled = savedBackRecall,
             digitTimeoutMs = savedDigitTimeoutMs,
@@ -494,6 +504,9 @@ class MainActivity : ComponentActivity(), TvActions {
         }
         stopLanConfigServer()
         stopWebRemoteServer()
+        if (::localRecorder.isInitialized) {
+            runCatching { localRecorder.stopRecording() }
+        }
         uiHandler.removeCallbacksAndMessages(null)
         worker.shutdownNow()
         super.onDestroy()
@@ -597,9 +610,6 @@ class MainActivity : ComponentActivity(), TvActions {
     // =========================================================================
 
     override fun setOsd(mode: OsdMode) {
-        if (mode == OsdMode.RECORDINGS && (!uiState.hasTvheadend || server == null)) {
-            return
-        }
         uiHandler.removeCallbacks(hideInfobarTask)
         uiHandler.removeCallbacks(recordingProgressTask)
         val keepReminder = uiState.programAlert?.isReminder == true && mode == OsdMode.INFOBAR
@@ -718,6 +728,21 @@ class MainActivity : ComponentActivity(), TvActions {
             uiState = uiState.copy(reminders = nextRem.toSet())
         }
 
+        val useLocal = st.effectiveRecordMode() == TvUiState.RECORD_MODE_LOCAL || channel.isExternal()
+        val isAiring = program.start <= epochSec() && program.end > epochSec()
+        if (useLocal) {
+            val isLocallyRecordingThis = st.localRecordingChannelId == channel.id && isAiring
+            if (record && isAiring && !isLocallyRecordingThis) {
+                startLocalRecordingFor(channel, program.title)
+                if (remind) showNotice("已预约提醒并开始本地录制：${program.title}")
+            } else if (!record && isLocallyRecordingThis) {
+                stopLocalRecordingInternal(notice = if (remind) "已停止本地录制，保留开播提醒" else "已停止本地录制")
+            } else {
+                showNotice(if (remind) "已预约开播提醒 ${program.title}" else "已取消预约 ${program.title}")
+            }
+            return
+        }
+
         val activeServer = server
         if (!st.hasTvheadend || activeServer == null) {
             showNotice(if (remind) "已预约开播提醒 ${program.title}" else "已取消预约 ${program.title}")
@@ -770,40 +795,42 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun openRecordings() {
-        if (!uiState.hasTvheadend || server == null) {
-            showNotice("录制回看需要连接 Tvheadend 服务器")
-            return
-        }
         setOsd(OsdMode.RECORDINGS)
         refreshRecordings()
     }
 
     override fun refreshRecordings() {
-        if (!uiState.hasTvheadend) return
-        val activeServer = server ?: return
+        val activeServer = if (uiState.hasTvheadend) server else null
         val req = ++dvrRequest
         uiState = uiState.copy(loadingDvr = true)
         worker.execute {
-            try {
-                val entries = activeServer.dvrEntries()
-                uiHandler.post {
-                    if (req != dvrRequest || isDestroyed) return@post
-                    uiState = uiState.copy(dvrEntries = entries, loadingDvr = false)
+            val localEntries = runCatching { localRecorder.listAsDvrEntries() }.getOrDefault(emptyList())
+            var remoteError: String? = null
+            val remoteEntries = if (activeServer != null) {
+                try {
+                    activeServer.dvrEntries()
+                } catch (e: Exception) {
+                    remoteError = e.message ?: "读取远端录制列表失败"
+                    emptyList()
                 }
-            } catch (e: Exception) {
-                uiHandler.post {
-                    if (req != dvrRequest || isDestroyed) return@post
-                    uiState = uiState.copy(loadingDvr = false)
-                    if (uiState.osd == OsdMode.RECORDINGS) {
-                        showNotice(e.message ?: "读取录制列表失败")
-                    }
+            } else emptyList()
+            val merged = (localEntries + remoteEntries).sortedByDescending { it.start }
+            uiHandler.post {
+                if (req != dvrRequest || isDestroyed) return@post
+                uiState = uiState.copy(dvrEntries = merged, loadingDvr = false)
+                if (remoteError != null && uiState.osd == OsdMode.RECORDINGS) {
+                    showNotice(remoteError)
                 }
             }
         }
     }
 
     override fun playRecording(entry: Tvheadend.DvrEntry) {
-        if (!uiState.hasTvheadend || server == null) return
+        val isLocal = LocalRecorder.isLocalUuid(entry.uuid)
+        if (!isLocal && (!uiState.hasTvheadend || server == null)) {
+            showNotice("远端录像需要连接 Tvheadend 服务器")
+            return
+        }
         if (!entry.finished && !entry.recording) {
             showNotice("该节目尚未开始录制")
             return
@@ -850,6 +877,28 @@ class MainActivity : ComponentActivity(), TvActions {
     }
 
     override fun cancelRecording(entry: Tvheadend.DvrEntry) {
+        if (LocalRecorder.isLocalUuid(entry.uuid)) {
+            worker.execute {
+                val ok = localRecorder.deleteRecording(entry.uuid)
+                val stillRec = localRecorder.isRecording()
+                uiHandler.post {
+                    if (isDestroyed) return@post
+                    if (!stillRec && uiState.localRecordingChannelId != null) {
+                        uiState = uiState.copy(
+                            localRecordingChannelId = null,
+                            localRecordingChannelName = null,
+                            localRecordingStartedSec = 0L,
+                        )
+                    }
+                    if (uiState.playingRecording?.uuid == entry.uuid) {
+                        stopRecordingPlayback()
+                    }
+                    showNotice(if (ok) "已删除本地录像：${entry.title}" else "删除本地录像失败")
+                    refreshRecordings()
+                }
+            }
+            return
+        }
         if (!uiState.hasTvheadend) return
         val activeServer = server ?: return
         worker.execute {
@@ -1207,6 +1256,139 @@ class MainActivity : ComponentActivity(), TvActions {
             if (targetChannelName != null) "$targetChannelName · 音频解码：$label（已记住本台）"
             else "音频解码：$label",
         )
+    }
+
+    override fun cycleRecordMode(delta: Int) {
+        if (!uiState.hasTvheadend) {
+            showNotice("当前为 M3U 直播源，默认使用本地存储录制")
+            return
+        }
+        val size = TvUiState.RECORD_MODE_LABELS.size
+        val next = (uiState.recordMode + delta + size) % size
+        prefs.edit().putInt("record_mode", next).apply()
+        uiState = uiState.copy(recordMode = next)
+        showNotice("录制方式：${TvUiState.RECORD_MODE_LABELS[next]}")
+    }
+
+    override fun toggleLiveRecording() {
+        if (localRecorder.isRecording()) {
+            stopLocalRecordingInternal("已停止本地录制")
+            return
+        }
+        val ch = uiState.tuned
+        if (ch == null) {
+            showNotice("请先播放一个频道后再录制")
+            return
+        }
+        val curProg = uiState.currentProgram(ch.id)
+        val effectiveMode = uiState.effectiveRecordMode()
+        if (effectiveMode == TvUiState.RECORD_MODE_REMOTE && !ch.isExternal()) {
+            val activeServer = server
+            if (activeServer != null && curProg != null && uiState.canDvrRecord(curProg)) {
+                worker.execute {
+                    try {
+                        activeServer.createDvrByEvent(curProg.id)
+                        uiHandler.post {
+                            if (isDestroyed) return@post
+                            showNotice("已提交 Tvheadend 远端录制：${curProg.title}")
+                            refreshRecordings()
+                        }
+                    } catch (e: Exception) {
+                        uiHandler.post {
+                            if (!isDestroyed) showNotice(e.message ?: "远端录制失败")
+                        }
+                    }
+                }
+                return
+            }
+            // Fallback to local recording if current channel has no TVH EPG event
+            startLocalRecordingFor(ch, curProg?.title ?: ch.name)
+            return
+        }
+        startLocalRecordingFor(ch, curProg?.title ?: ch.name)
+    }
+
+    private fun startLocalRecordingFor(channel: Tvheadend.Channel, title: String) {
+        val routeIdx = uiState.activeRouteIndex.coerceIn(0, (channel.routes.size - 1).coerceAtLeast(0))
+        val activeRoute = channel.routes.getOrNull(routeIdx)
+        val activeServer = server
+        worker.execute {
+            try {
+                val stream: Tvheadend.Stream = when {
+                    activeRoute != null && activeRoute.isExternal() ->
+                        Tvheadend.Stream(java.net.URI.create(activeRoute.streamUrl))
+                    activeRoute == null && channel.isExternal() ->
+                        Tvheadend.Stream(java.net.URI.create(channel.streamUrl))
+                    activeServer != null -> activeServer.stream(channel)
+                    else -> throw IllegalStateException("未找到可用的录制流地址")
+                }
+                val started = localRecorder.startRecording(
+                    channelId = channel.id,
+                    channelName = channel.name,
+                    title = title.ifBlank { channel.name },
+                    streamUrl = stream.url,
+                    headers = stream.headers,
+                    onChanged = {
+                        uiHandler.post {
+                            if (isDestroyed) return@post
+                            if (!localRecorder.isRecording() && uiState.localRecordingChannelId == channel.id) {
+                                uiState = uiState.copy(
+                                    localRecordingChannelId = null,
+                                    localRecordingChannelName = null,
+                                    localRecordingStartedSec = 0L,
+                                )
+                            }
+                            refreshRecordings()
+                        }
+                    },
+                    onError = { err ->
+                        uiHandler.post {
+                            if (isDestroyed) return@post
+                            if (uiState.localRecordingChannelId == channel.id) {
+                                uiState = uiState.copy(
+                                    localRecordingChannelId = null,
+                                    localRecordingChannelName = null,
+                                    localRecordingStartedSec = 0L,
+                                )
+                            }
+                            showNotice("本地录制已中断：$err")
+                            refreshRecordings()
+                        }
+                    },
+                )
+                uiHandler.post {
+                    if (isDestroyed) return@post
+                    uiState = uiState.copy(
+                        localRecordingChannelId = started.channelId,
+                        localRecordingChannelName = started.channelName,
+                        localRecordingStartedSec = started.startSec,
+                        clockEpochSec = epochSec(),
+                    )
+                    showNotice("开始本地录制：${started.title}")
+                    refreshRecordings()
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    if (!isDestroyed) showNotice(e.message ?: "启动本地录制失败")
+                }
+            }
+        }
+    }
+
+    private fun stopLocalRecordingInternal(notice: String) {
+        worker.execute {
+            localRecorder.stopRecording()
+            uiHandler.post {
+                if (isDestroyed) return@post
+                uiState = uiState.copy(
+                    localRecordingChannelId = null,
+                    localRecordingChannelName = null,
+                    localRecordingStartedSec = 0L,
+                )
+                showNotice(notice)
+                refreshRecordings()
+            }
+        }
     }
 
     override fun cycleZapDirection(delta: Int) {
@@ -2214,8 +2396,6 @@ class MainActivity : ComponentActivity(), TvActions {
                         tuned = selected,
                         activeRouteIndex = selectedRouteIdx,
                         playingRecording = null,
-                        dvrEntries = if (source == null) emptyList() else uiState.dvrEntries,
-                        loadingDvr = if (source == null) false else uiState.loadingDvr,
                         ratioIndex = selectedRatio,
                         videoDecoderMode = selectedVideoDecoder,
                         audioDecoderMode = selectedAudioDecoder,
@@ -2234,7 +2414,7 @@ class MainActivity : ComponentActivity(), TvActions {
                     )
 
                     loadGuide()
-                    if (source != null) refreshRecordings()
+                    refreshRecordings()
                     if (selected != null) {
                         setOsd(OsdMode.INFOBAR)
                         startStream()
@@ -2306,8 +2486,14 @@ class MainActivity : ComponentActivity(), TvActions {
                 val stream: Tvheadend.Stream
                 val streamKeyId: String
                 if (rec != null) {
-                    val active = server ?: throw IllegalStateException("未连接 Tvheadend 服务器")
-                    stream = active.dvrStream(rec.uuid)
+                    if (LocalRecorder.isLocalUuid(rec.uuid)) {
+                        val file = localRecorder.fileForUuid(rec.uuid)
+                            ?: throw IllegalStateException("本地录像文件不存在或已被删除")
+                        stream = Tvheadend.Stream(file.toURI())
+                    } else {
+                        val active = server ?: throw IllegalStateException("未连接 Tvheadend 服务器")
+                        stream = active.dvrStream(rec.uuid)
+                    }
                     streamKeyId = "dvr_${rec.uuid}"
                 } else if (ch != null && activeRoute != null && activeRoute.isExternal()) {
                     stream = Tvheadend.Stream(java.net.URI.create(activeRoute.streamUrl))
@@ -2429,6 +2615,7 @@ class MainActivity : ComponentActivity(), TvActions {
             .setReadTimeoutMs(12_000)
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(stream.headers)
+        val dataSourceFactory = DefaultDataSource.Factory(this, http)
         val isHlsUrl = stream.url.lowercase(Locale.ROOT).let {
             it.contains(".m3u8") || it.contains("format=m3u8") || it.contains("type=m3u8")
         }
@@ -2436,7 +2623,7 @@ class MainActivity : ComponentActivity(), TvActions {
             androidx.media3.exoplayer.hls.HlsMediaSource.Factory(http)
                 .setExtractorFactory(BroadcastVideo.createHlsExtractorFactory())
         } else {
-            DefaultMediaSourceFactory(http, BroadcastVideo.createExtractorsFactory())
+            DefaultMediaSourceFactory(dataSourceFactory, BroadcastVideo.createExtractorsFactory())
         }
         val renderersFactory = BroadcastRenderersFactory(
             context = this,
