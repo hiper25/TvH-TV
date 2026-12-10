@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -1413,7 +1414,12 @@ private fun CategoryRow(
             fontSize = 13.sp,
             fontWeight = if (isFocused || isActive) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.basicMarquee(
+                iterations = Int.MAX_VALUE,
+                repeatDelayMillis = 1200,
+                initialDelayMillis = 700,
+                velocity = 28.dp,
+            ),
         )
     }
 }
@@ -1504,14 +1510,26 @@ private fun ChannelRow(
             modifier = Modifier.weight(1f),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                val scrollName = isFocused || isPlaying
                 Text(
                     text = name,
                     color = if (isFocused || !isPlaying) TvColors.Text else TvColors.Accent,
                     fontSize = 13.5.sp,
                     fontWeight = if (isFocused || isPlaying) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    overflow = if (scrollName) TextOverflow.Clip else TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .then(
+                            if (scrollName) {
+                                Modifier.basicMarquee(
+                                    iterations = Int.MAX_VALUE,
+                                    repeatDelayMillis = 1200,
+                                    initialDelayMillis = 600,
+                                    velocity = 32.dp,
+                                )
+                            } else Modifier,
+                        ),
                 )
                 if (!sourceBadge.isNullOrEmpty()) {
                     Spacer(Modifier.width(5.dp))
@@ -1535,12 +1553,21 @@ private fun ChannelRow(
             }
             if (programTitle != null) {
                 Spacer(Modifier.height(1.dp))
+                val scrollProg = isFocused || isPlaying
                 Text(
                     text = programTitle,
                     color = if (isFocused) TvColors.TextFocusSub else TvColors.TextMuted,
                     fontSize = 10.sp,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    overflow = if (scrollProg) TextOverflow.Clip else TextOverflow.Ellipsis,
+                    modifier = if (scrollProg) {
+                        Modifier.basicMarquee(
+                            iterations = Int.MAX_VALUE,
+                            repeatDelayMillis = 1200,
+                            initialDelayMillis = 800,
+                            velocity = 30.dp,
+                        )
+                    } else Modifier,
                 )
             }
         }
@@ -1981,14 +2008,26 @@ private fun EpgChannelRow(
                 reserveSlot = reserveLogoSlot,
             )
         }
+        val scrollEpgName = isFocused || isSelected
         Text(
             text = name,
             color = if (isFocused || !isSelected) TvColors.Text else TvColors.Accent,
             fontSize = 12.sp,
             fontWeight = if (isSelected || isFocused) FontWeight.Medium else FontWeight.Normal,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            overflow = if (scrollEpgName) TextOverflow.Clip else TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .then(
+                    if (scrollEpgName) {
+                        Modifier.basicMarquee(
+                            iterations = Int.MAX_VALUE,
+                            repeatDelayMillis = 1200,
+                            initialDelayMillis = 600,
+                            velocity = 30.dp,
+                        )
+                    } else Modifier,
+                ),
         )
     }
 }
