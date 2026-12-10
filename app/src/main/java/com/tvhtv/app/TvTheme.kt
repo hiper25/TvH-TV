@@ -64,12 +64,12 @@ object TvColors {
 }
 
 object TvShapes {
-    val Panel = RoundedCornerShape(14.dp)
-    val Row = RoundedCornerShape(9.dp)
-    val Compact = RoundedCornerShape(7.dp)
-    val Badge = RoundedCornerShape(5.dp)
+    val Panel = RoundedCornerShape(18.dp)
+    val Row = RoundedCornerShape(12.dp)
+    val Compact = RoundedCornerShape(10.dp)
+    val Badge = RoundedCornerShape(999.dp)
     val Pill = RoundedCornerShape(999.dp)
-    val Track = RoundedCornerShape(3.dp)
+    val Track = RoundedCornerShape(999.dp)
 }
 
 private val EnigmaColorScheme = darkColorScheme(
@@ -236,6 +236,18 @@ fun TvGlyph(
                 drawLine(tint, pt(16.8f, 16.8f), pt(18.4f, 18.4f), stroke.width, StrokeCap.Round)
                 drawLine(tint, pt(18.4f, 5.6f), pt(16.8f, 7.2f), stroke.width, StrokeCap.Round)
                 drawLine(tint, pt(7.2f, 16.8f), pt(5.6f, 18.4f), stroke.width, StrokeCap.Round)
+            }
+            "sharpen" -> {
+                // Crisp 4-point clarity diamond / sparkle
+                path1.reset()
+                path1.moveTo(pt(12f, 3.4f).x, pt(12f, 3.4f).y)
+                path1.quadraticTo(pt(12.8f, 11.2f).x, pt(12.8f, 11.2f).y, pt(20.6f, 12f).x, pt(20.6f, 12f).y)
+                path1.quadraticTo(pt(12.8f, 12.8f).x, pt(12.8f, 12.8f).y, pt(12f, 20.6f).x, pt(12f, 20.6f).y)
+                path1.quadraticTo(pt(11.2f, 12.8f).x, pt(11.2f, 12.8f).y, pt(3.4f, 12f).x, pt(3.4f, 12f).y)
+                path1.quadraticTo(pt(11.2f, 11.2f).x, pt(11.2f, 11.2f).y, pt(12f, 3.4f).x, pt(12f, 3.4f).y)
+                path1.close()
+                drawPath(path1, tint, style = stroke)
+                drawCircle(tint, 1.3f * s, pt(12f, 12f), style = Fill)
             }
             "decoder" -> {
                 drawRoundRect(tint, pt(6.5f, 6.5f), Size(11f * s, 11f * s), CornerRadius(2f * s), style = stroke)

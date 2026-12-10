@@ -399,11 +399,12 @@ fun TvOsdOverlay(
             val displayText = topRightText ?: lastTopRightText
             if (displayText.isNotEmpty()) {
                 Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .clip(TvShapes.Row)
+                        .clip(TvShapes.Pill)
                         .background(TvColors.Surface)
-                        .border(0.8.dp, TvColors.Edge, TvShapes.Row)
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                        .border(0.8.dp, TvColors.Edge, TvShapes.Pill)
+                        .padding(horizontal = 16.dp, vertical = 7.dp),
                 ) {
                     Text(
                         text = displayText,
@@ -453,9 +454,20 @@ private fun InfobarOsd(
             else -> ""
         }
     }
-    val techBadges = remember(state.streamMeta, audioSpec, subBadge, channel.tags, channel.routes.size, state.activeRouteIndex, state.savedProfile) {
-        buildList(7) {
-            if (state.streamMeta.isNotEmpty()) {
+    val diagBadges = remember(
+        state.streamDiagnostics,
+        state.streamMeta,
+        audioSpec,
+        subBadge,
+        channel.tags,
+        channel.routes.size,
+        state.activeRouteIndex,
+        state.savedProfile,
+    ) {
+        buildList(12) {
+            if (state.streamDiagnostics.isNotEmpty()) {
+                addAll(state.streamDiagnostics)
+            } else if (state.streamMeta.isNotEmpty()) {
                 for (part in state.streamMeta.split(" · ")) {
                     if (part.isNotBlank()) add(part)
                 }
@@ -480,240 +492,284 @@ private fun InfobarOsd(
     val dateText = remember(now / 60L) { fmtDateShort.format(Date(now * 1000L)) }
     val isFav = state.isFavorite(channel)
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    // Two-row modern glass Infobar (~+22% taller than before):
+    // Top ~72%: Channel + EPG Program/Progress + Clock
+    // Bottom ~28%: Full media diagnostics bar (res/fps/codec, bit depth/color space/transfer, decoder, audio, subtitles, GPU filters)
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(86.dp)
+            .height(108.dp)
             .clip(TvShapes.Panel)
             .background(TvColors.Surface)
             .border(0.8.dp, TvColors.Edge, TvShapes.Panel)
-            .padding(horizontal = 18.dp, vertical = 10.dp),
+            .padding(horizontal = 18.dp, vertical = 9.dp),
     ) {
-        // Left: Dynamic-width Channel Number + Optional Logo + Name + Crisp Enigma2 Tech Badges
-        // Adapts snugly to short names (e.g. 81 翡翠台) and caps cleanly on long names
-        val logoUrl = state.logoUrlFor(channel)
+        // ── Top Row (~72%): Channel + Program + Clock ─────────────────────────
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.widthIn(min = 148.dp, max = if (logoUrl.isNotEmpty()) 388.dp else 336.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(0.72f),
         ) {
-            if (channel.number.isNotEmpty()) {
-                Text(
-                    text = channel.number,
-                    color = TvColors.Accent,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.width(12.dp))
-            }
-            if (logoUrl.isNotEmpty()) {
-                ChannelLogoImage(
-                    url = logoUrl,
-                    slotWidth = 46.dp,
-                    slotHeight = 28.dp,
-                    trailingSpace = 10.dp,
-                )
-            }
-            Column(
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier.widthIn(max = 268.dp),
+            val logoUrl = state.logoUrlFor(channel)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.widthIn(min = 148.dp, max = if (logoUrl.isNotEmpty()) 356.dp else 304.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                if (channel.number.isNotEmpty()) {
                     Text(
-                        text = channel.name,
-                        color = TvColors.Text,
-                        fontSize = 15.5.sp,
+                        text = channel.number,
+                        color = TvColors.Accent,
+                        fontSize = 24.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (channel.tags.isNotEmpty() && state.streamMeta.isNotEmpty()) {
-                        Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(12.dp))
+                }
+                if (logoUrl.isNotEmpty()) {
+                    ChannelLogoImage(
+                        url = logoUrl,
+                        slotWidth = 44.dp,
+                        slotHeight = 28.dp,
+                        trailingSpace = 10.dp,
+                    )
+                }
+                Column(
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier.widthIn(max = 240.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = channel.name,
+                            color = TvColors.Text,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .basicMarquee(
+                                    iterations = Int.MAX_VALUE,
+                                    initialDelayMillis = 1200,
+                                    velocity = 28.dp,
+                                ),
+                        )
+                        if (state.localRecordingChannelId != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(TvShapes.Pill)
+                                    .background(Color(0x33F87171))
+                                    .border(0.6.dp, Color(0x70F87171), TvShapes.Pill)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                TvGlyph("record", TvColors.Error, Modifier.size(9.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = "本地录制中",
+                                    color = TvColors.Error,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    if (channel.tags.isNotEmpty()) {
+                        Spacer(Modifier.height(3.dp))
                         Text(
                             text = channel.tags[0],
                             color = TvColors.TextMuted,
-                            fontSize = 10.sp,
+                            fontSize = 10.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (state.localRecordingChannelId != null) {
-                        Spacer(Modifier.width(6.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(TvShapes.Pill)
-                                .background(Color(0x33F87171))
-                                .border(0.6.dp, Color(0x70F87171), TvShapes.Pill)
-                                .padding(horizontal = 6.dp, vertical = 1.5.dp),
-                        ) {
-                            TvGlyph("record", TvColors.Error, Modifier.size(9.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text(
-                                text = "本地录制中",
-                                color = TvColors.Error,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(5.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    for (idx in techBadges.indices) {
-                        val badge = techBadges[idx]
-                        val isPrimarySpec = idx == 0 && state.streamMeta.isNotEmpty()
-                        val isHdr = badge.contains("HDR") || badge.contains("HLG") || badge.startsWith("DV")
-                        val isSubOn = badge == subBadge && selectedSub != null
-                        val isSoft = badge == "软解"
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .clip(TvShapes.Badge)
-                                .background(
-                                    when {
-                                        isPrimarySpec -> TvColors.ActiveBg
-                                        isHdr || isSoft -> Color(0x2AE8BE5A)
-                                        isSubOn -> Color(0x285FA8F5)
-                                        else -> TvColors.PillBg
-                                    },
-                                )
-                                .border(0.6.dp, TvColors.Edge, TvShapes.Badge)
-                                .padding(horizontal = 6.dp, vertical = 2.5.dp),
-                        ) {
-                            Text(
-                                text = badge,
-                                color = when {
-                                    isPrimarySpec -> TvColors.Accent
-                                    isHdr || isSoft -> TvColors.Fav
-                                    isSubOn -> TvColors.Text
-                                    else -> TvColors.TextSub
-                                },
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        HairlineVertical(height = 46.dp, horizontalPadding = 16.dp)
-
-        // Center: Current program + thin Enigma2 progress bar + Next program
-        Column(
-            verticalArrangement = Arrangement.Center,
-            modifier = Modifier.weight(1f),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = playing?.title ?: "暂无节目信息",
-                    color = TvColors.Text,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (playing != null) {
-                    val remMin = maxOf(1L, (playing.end - now + 59L) / 60L)
-                    val rangeLabel = remember(playing.start, playing.end) { formatRange(playing) }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "$rangeLabel   +${remMin}分",
-                        color = TvColors.TextSub,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                    )
                 }
             }
 
-            Spacer(Modifier.height(5.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(3.dp)
-                    .clip(TvShapes.Track)
-                    .background(TvColors.Track),
+            HairlineVertical(height = 42.dp, horizontalPadding = 16.dp)
+
+            // Center: Current program + thin pill progress bar + Next program
+            Column(
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.weight(1f),
             ) {
-                if (progress > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(progress)
-                            .clip(TvShapes.Track)
-                            .background(TvColors.Accent),
-                    )
-                }
-            }
-            Spacer(Modifier.height(5.dp))
-
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                if (upcoming != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "随后",
-                        color = TvColors.TextMuted,
-                        fontSize = 10.5.sp,
+                        text = playing?.title ?: "暂无节目信息",
+                        color = TvColors.Text,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.Medium,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = upcoming.title,
-                        color = TvColors.TextSub,
-                        fontSize = 11.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    val nextStart = remember(upcoming.start) { formatClock(upcoming.start) }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = nextStart,
-                        color = TvColors.TextMuted,
-                        fontSize = 10.5.sp,
-                        maxLines = 1,
-                    )
-                } else {
-                    Text(
-                        text = "OK 频道列表   ·   → 电子节目单   ·   ← 隐藏信息",
-                        color = TvColors.TextMuted,
-                        fontSize = 10.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (playing != null) {
+                        val remMin = maxOf(1L, (playing.end - now + 59L) / 60L)
+                        val rangeLabel = remember(playing.start, playing.end) { formatRange(playing) }
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = "$rangeLabel   +${remMin}分",
+                            color = TvColors.TextSub,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                    }
                 }
+
+                Spacer(Modifier.height(5.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(TvShapes.Track)
+                        .background(TvColors.Track),
+                ) {
+                    if (progress > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(progress)
+                                .clip(TvShapes.Track)
+                                .background(TvColors.Accent),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(5.dp))
+
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    if (upcoming != null) {
+                        Text(
+                            text = "随后",
+                            color = TvColors.TextMuted,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = upcoming.title,
+                            color = TvColors.TextSub,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val nextStart = remember(upcoming.start) { formatClock(upcoming.start) }
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = nextStart,
+                            color = TvColors.TextMuted,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                        )
+                    } else {
+                        Text(
+                            text = "OK 频道列表   ·   → 电子节目单   ·   ← 隐藏信息",
+                            color = TvColors.TextMuted,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            HairlineVertical(height = 42.dp, horizontalPadding = 16.dp)
+
+            // Right: Centered Clock + Date + Favorite Star
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.widthIn(min = 90.dp),
+            ) {
+                Text(
+                    text = clockText,
+                    color = TvColors.Text,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = if (isFav) "★ $dateText" else dateText,
+                    color = if (isFav) TvColors.Fav else TvColors.TextMuted,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                )
             }
         }
 
-        HairlineVertical(height = 46.dp, horizontalPadding = 16.dp)
+        // ── Subtle Hairline Divider ───────────────────────────────────────────
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .height(0.6.dp)
+                .background(TvColors.Hairline),
+        )
 
-        // Right: Centered Clock + Date + Favorite Star
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-            modifier = Modifier.widthIn(min = 90.dp),
+        // ── Bottom Row (~28%): Media Color / BitDepth / Decoder / Subtitle Bar ─
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(0.28f),
         ) {
-            Text(
-                text = clockText,
-                color = TvColors.Text,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = if (isFav) "★ $dateText" else dateText,
-                color = if (isFav) TvColors.Fav else TvColors.TextMuted,
-                fontSize = 10.5.sp,
-                maxLines = 1,
-            )
+            if (diagBadges.isEmpty()) {
+                Text(
+                    text = "正在解析音视频流与色彩参数…",
+                    color = TvColors.TextMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+            } else {
+                for (idx in diagBadges.indices) {
+                    val badge = diagBadges[idx]
+                    val isPrimary = idx == 0 && (state.streamDiagnostics.isNotEmpty() || state.streamMeta.isNotEmpty())
+                    val isHighlight = badge.contains("HLG") || badge.contains("HDR") || badge.startsWith("DV")
+                        || badge.startsWith("软解") || badge.contains("DRA软解") || badge.contains("CAS锐化")
+                    val isSubOn = badge == subBadge && selectedSub != null
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(TvShapes.Pill)
+                            .background(
+                                when {
+                                    isPrimary -> TvColors.ActiveBg
+                                    isHighlight -> Color(0x2AE8BE5A)
+                                    isSubOn -> Color(0x285FA8F5)
+                                    else -> TvColors.PillBg
+                                },
+                            )
+                            .border(
+                                0.6.dp,
+                                when {
+                                    isPrimary -> Color(0x455FA8F5)
+                                    isHighlight -> Color(0x45E8BE5A)
+                                    isSubOn -> Color(0x455FA8F5)
+                                    else -> TvColors.PillBorder
+                                },
+                                TvShapes.Pill,
+                            )
+                            .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                    ) {
+                        Text(
+                            text = badge,
+                            color = when {
+                                isPrimary -> TvColors.Accent
+                                isHighlight -> TvColors.Fav
+                                isSubOn -> TvColors.Text
+                                else -> TvColors.TextSub
+                            },
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -971,26 +1027,26 @@ private fun RecordingInfobarOsd(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(5.dp)
-                        .clip(RoundedCornerShape(3.dp))
+                        .clip(TvShapes.Track)
                         .background(trackColor),
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .fillMaxWidth(progress)
-                            .clip(RoundedCornerShape(3.dp))
+                            .clip(TvShapes.Track)
                             .background(fillColor),
                     )
                 }
-                val thumbSize = 10.dp
+                val thumbSize = 11.dp
                 val maxOffset = (maxWidth - thumbSize).coerceAtLeast(0.dp)
                 Box(
                     modifier = Modifier
                         .padding(start = maxOffset * progress)
                         .size(thumbSize)
-                        .clip(RoundedCornerShape(5.dp))
+                        .clip(TvShapes.Pill)
                         .background(TvColors.Text)
-                        .border(1.5.dp, fillColor, RoundedCornerShape(5.dp)),
+                        .border(1.5.dp, fillColor, TvShapes.Pill),
                 )
             }
 
@@ -2898,6 +2954,35 @@ private fun RightMenuOsd(
                 onRight = { actions.cycleHdrMode(1) },
                 onClick = { actions.cycleHdrMode(1) },
             )
+            MenuRow(
+                icon = "hdr",
+                label = "HLG 识别",
+                value = TvUiState.HLG_FIX_LABELS.getOrElse(state.hlgFixMode) { "关闭" } +
+                    if (state.hlgFixPerChannel) " · 本台" else "",
+                valueColor = if (state.hlgFixMode == TvUiState.HLG_FIX_OFF) TvColors.TextMuted else TvColors.Fav,
+                onLeft = { actions.cycleHlgFixMode(-1) },
+                onRight = { actions.cycleHlgFixMode(1) },
+                onClick = { actions.cycleHlgFixMode(1) },
+            )
+            if (state.colorSourceHint.isNotEmpty()) {
+                Text(
+                    text = "颜色判定：${state.colorSourceHint}",
+                    color = TvColors.TextMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 34.dp, end = 8.dp, bottom = 3.dp),
+                )
+            }
+            MenuRow(
+                icon = "sharpen",
+                label = "GPU 锐化",
+                value = TvUiState.SHARPEN_LABELS.getOrElse(state.sharpenMode) { "关闭" },
+                valueColor = if (state.sharpenMode == TvUiState.SHARPEN_OFF) TvColors.TextMuted else TvColors.Accent,
+                onLeft = { actions.cycleSharpenMode(-1) },
+                onRight = { actions.cycleSharpenMode(1) },
+                onClick = { actions.cycleSharpenMode(1) },
+            )
             val effRecordMode = state.effectiveRecordMode()
             MenuRow(
                 icon = if (effRecordMode == TvUiState.RECORD_MODE_LOCAL) "storage" else "cloud",
@@ -4296,9 +4381,9 @@ private fun ActionButton(
         modifier = Modifier
             .width(width)
             .height(36.dp)
-            .clip(TvShapes.Row)
+            .clip(TvShapes.Pill)
             .background(bg)
-            .border(if (isFocused) 1.2.dp else 0.7.dp, borderColor, TvShapes.Row)
+            .border(if (isFocused) 1.2.dp else 0.7.dp, borderColor, TvShapes.Pill)
             .focusRequester(focusRequester)
             .onFocusChanged { isFocused = it.isFocused }
             .clickable(onClick = onClick),
